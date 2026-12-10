@@ -141,8 +141,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     load_secret_env(ROOT)
     job = args.job_name or (args.profile + '-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ'))
-    frozen_options = dict(exact_images=args.exact_images, allow_unfrozen_harbor=args.allow_unfrozen_harbor,
-                          docker_backend=args.docker_backend)
+    frozen_options = {'exact_images': args.exact_images, 'allow_unfrozen_harbor': args.allow_unfrozen_harbor,
+                      'docker_backend': args.docker_backend}
     if args.check:
         print(json.dumps(verify_frozen(runtime=True, **frozen_options), indent=2))
         return 0
