@@ -52,11 +52,24 @@ def harbor_runtime(frozen, *, allow_unfrozen_harbor=False, docker_backend='stand
     return installed
 
 
+def task_checksum(task_dir):
+    """The frozen task checksum, computed without Harbor.
+
+    freeze.json records Harbor 0.24.0's Task.checksum, which is dirhash(task_dir, 'sha256'). Newer Harbor
+    deprecates that property, so compute the same digest with dirhash (pinned in the closeloop lock) directly.
+    """
+    try:
+        from dirhash import dirhash
+    except ImportError as exc:
+        raise ValueError('Install dirhash from env/closeloop/requirements.lock to verify the frozen task.') from exc
+    return dirhash(task_dir, 'sha256')
+
+
 def verify_frozen(*, runtime=False, exact_images=False, allow_unfrozen_harbor=False, docker_backend='standard'):
     """Task files and the hosted adapter must match the freeze; locally built images need only exist.
 
-    Harbor must be the frozen release unless allow_unfrozen_harbor is set. Either way, Harbor's own checksum of
-    the task must still equal the frozen one.
+    Harbor must be the frozen release unless allow_unfrozen_harbor is set. Either way, the installed Harbor
+    must load the task, and the task checksum must still equal the frozen one.
     """
     frozen = json.loads(FREEZE.read_text())
     actual_files = {str(p.relative_to(TASK)) for p in TASK.rglob('*') if p.is_file()}
@@ -78,9 +91,10 @@ def verify_frozen(*, runtime=False, exact_images=False, allow_unfrozen_harbor=Fa
         return report
     harbor_version = harbor_runtime(frozen, allow_unfrozen_harbor=allow_unfrozen_harbor, docker_backend=docker_backend)
     from harbor.models.task.task import Task
-    checksum = Task(TASK).checksum
+    Task(TASK)  # The installed Harbor must still parse and validate the frozen task.
+    checksum = task_checksum(TASK)
     if checksum != frozen['task_checksum']:
-        raise ValueError('Harbor task checksum differs from the freeze.')
+        raise ValueError('Task checksum differs from the freeze.')
     images = {}
     for tag, record in frozen['images'].items():
         result = subprocess.run(['docker', 'image', 'inspect', tag], env=docker_env(), capture_output=True)

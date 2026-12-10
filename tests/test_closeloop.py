@@ -1,6 +1,7 @@
 import ast
 import importlib.util
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -42,6 +43,23 @@ class HarborVersionTests(unittest.TestCase):
             self.assertEqual(closeloop.main(['fixture', '--check']), 0)
         self.assertTrue(seen['allow_unfrozen_harbor'])
         self.assertEqual(seen['docker_backend'], 'standard')
+
+
+class TaskChecksumTests(unittest.TestCase):
+    def test_checksum_matches_harbor_024_without_importing_harbor(self):
+        if importlib.util.find_spec('dirhash') is None:
+            self.skipTest('dirhash is installed with the closeloop runtime')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); (root / 'sub').mkdir()
+            (root / 'a.txt').write_bytes(b'alpha\n'); (root / 'sub/b.bin').write_bytes(b'beta\n')
+            with patch.dict(sys.modules, {'harbor': None, 'harbor.models.task.task': None}):
+                checksum = closeloop.task_checksum(root)
+        # Value of Harbor 0.24.0's Task.checksum (dirhash 0.5.0, sha256) for this tree.
+        self.assertEqual(checksum, '2d009f449908ae62045abec45be5dbc154643802e66a1666d7bafee8e113cc89')
+
+    def test_missing_dirhash_is_a_clear_error(self):
+        with patch.dict(sys.modules, {'dirhash': None}), self.assertRaisesRegex(ValueError, 'requirements.lock'):
+            closeloop.task_checksum(ROOT)
 
 
 class ControllerSourceTests(unittest.TestCase):
