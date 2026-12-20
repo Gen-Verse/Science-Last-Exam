@@ -47,6 +47,10 @@ def main():
             continue
         wanted = [m for m in members if m['dataset'] == kind]
         missing = [m for m in wanted if not intact(ROOT / m['path'], m)]
+        for member in wanted:
+            target = ROOT / member['path']
+            if member.get('executable') and target.is_file() and member not in missing:
+                target.chmod(0o755)
         repo = release['datasets'][kind]
         revision = args.revision or release['revisions'][kind]
         if not missing:
