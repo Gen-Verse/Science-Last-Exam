@@ -70,7 +70,8 @@ class PreparationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); checkout = root / 'checkout'; snapshot = root / 'snapshot'
             release = checkout / 'releases/v1'; release.mkdir(parents=True)
-            (release / 'release.json').write_text(json.dumps({'datasets': {'data': 'test/data', 'reference': 'test/reference'}}))
+            (release / 'release.json').write_text(json.dumps({'datasets': {'data': 'test/data', 'reference': 'test/reference'},
+                                                    'revisions': {'data': '1' * 40, 'reference': '2' * 40}}))
             name = 'tasks/protocol-planning/selected/tests/gold.json'
             source = snapshot / name; source.parent.mkdir(parents=True); source.write_bytes(b'{"value": 1}\n')
             member = {'dataset': 'reference', 'path': name, 'size': source.stat().st_size,
@@ -83,6 +84,7 @@ class PreparationTests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 fetcher.main()
             self.assertEqual(download.call_count, 1)
+            self.assertEqual(download.call_args.kwargs['revision'], '2' * 40)
             self.assertEqual(download.call_args.kwargs['allow_patterns'], [name])
             self.assertEqual((checkout / name).read_bytes(), source.read_bytes())
 
