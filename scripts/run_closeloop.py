@@ -34,8 +34,43 @@ def docker_env():
     return env
 
 
-def verify_frozen(*, runtime=False, exact_images=False):
-    """Task files and the hosted adapter must match the freeze; locally built images need only exist."""
+def harbor_runtime(frozen, *, allow_unfrozen_harbor=False, docker_backend='standard'):
+    """Return the installed Harbor version: the frozen one, or another one the caller explicitly accepted.
+
+    The bridge backend overwrites Harbor's own Docker environment files with copies captured from the frozen
+    release, so it is only offered on that release.
+    """
+    installed = importlib.metadata.version('harbor')
+    if installed == frozen['harbor_version']:
+        return installed
+    if not allow_unfrozen_harbor:
+        raise ValueError('Use env/.venv-closeloop/bin/python (Harbor ' + frozen['harbor_version'] + '), or pass '
+                         '--allow-unfrozen-harbor to run under the installed Harbor ' + installed + '.')
+    if docker_backend == 'bridge':
+        raise ValueError('The bridge backend patches Harbor ' + frozen['harbor_version'] + ' internals; '
+                         'use --docker-backend standard with Harbor ' + installed + '.')
+    return installed
+
+
+def task_checksum(task_dir):
+    """The frozen task checksum, computed without Harbor.
+
+    freeze.json records Harbor 0.24.0's Task.checksum, which is dirhash(task_dir, 'sha256'). Newer Harbor
+    deprecates that property, so compute the same digest with dirhash (pinned in the closeloop lock) directly.
+    """
+    try:
+        from dirhash import dirhash
+    except ImportError as exc:
+        raise ValueError('Install dirhash from env/closeloop/requirements.lock to verify the frozen task.') from exc
+    return dirhash(task_dir, 'sha256')
+
+
+def verify_frozen(*, runtime=False, exact_images=False, allow_unfrozen_harbor=False, docker_backend='standard'):
+    """Task files and the hosted adapter must match the freeze; locally built images need only exist.
+
+    Harbor must be the frozen release unless allow_unfrozen_harbor is set. Either way, the installed Harbor
+    must load the task, and the task checksum must still equal the frozen one.
+    """
     frozen = json.loads(FREEZE.read_text())
     actual_files = {str(p.relative_to(TASK)) for p in TASK.rglob('*') if p.is_file()}
     missing = set(frozen['task_files']) - actual_files
@@ -54,12 +89,12 @@ def verify_frozen(*, runtime=False, exact_images=False):
               'model_calls': 0}
     if not runtime:
         return report
-    if importlib.metadata.version('harbor') != frozen['harbor_version']:
-        raise ValueError('Use env/.venv-closeloop/bin/python (Harbor ' + frozen['harbor_version'] + ').')
+    harbor_version = harbor_runtime(frozen, allow_unfrozen_harbor=allow_unfrozen_harbor, docker_backend=docker_backend)
     from harbor.models.task.task import Task
-    checksum = Task(TASK).checksum
+    Task(TASK)  # The installed Harbor must still parse and validate the frozen task.
+    checksum = task_checksum(TASK)
     if checksum != frozen['task_checksum']:
-        raise ValueError('Harbor task checksum differs from the freeze.')
+        raise ValueError('Task checksum differs from the freeze.')
     images = {}
     for tag, record in frozen['images'].items():
         result = subprocess.run(['docker', 'image', 'inspect', tag], env=docker_env(), capture_output=True)
@@ -72,7 +107,9 @@ def verify_frozen(*, runtime=False, exact_images=False):
     version = subprocess.check_output([str(CODEX), '--version'], text=True).strip()
     if version != frozen['codex_version']:
         raise ValueError('Project Codex CLI differs from the freeze; run bash env/closeloop/setup.sh.')
-    report.update(task_checksum=checksum, harbor_version=frozen['harbor_version'], images=images, codex_version=version)
+    report.update(task_checksum=checksum, harbor_version=harbor_version, harbor_version_frozen=frozen['harbor_version'],
+                  harbor_version_matches_freeze=harbor_version == frozen['harbor_version'], images=images,
+                  codex_version=version)
     return report
 
 
@@ -110,18 +147,25 @@ def main(argv=None):
     parser.add_argument('--jobs-dir', type=Path, default=ROOT / 'runs/end-to-end-science')
     parser.add_argument('--fixture-dir', type=Path)
     parser.add_argument('--docker-backend', choices=('bridge', 'standard'), default='standard')
+    parser.add_argument('--allow-unfrozen-harbor', action='store_true',
+                        default=os.environ.get('SLE_ALLOW_UNFROZEN_HARBOR') == '1',
+                        help='Run under the installed Harbor even if it is not the frozen release (standard backend only). '
+                             'Task files, the Harbor task checksum, the adapter and the Codex CLI are still verified; '
+                             'the Harbor version used is recorded. Also set by SLE_ALLOW_UNFROZEN_HARBOR=1.')
     args = parser.parse_args(argv)
     load_secret_env(ROOT)
     job = args.job_name or (args.profile + '-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ'))
+    frozen_options = {'exact_images': args.exact_images, 'allow_unfrozen_harbor': args.allow_unfrozen_harbor,
+                      'docker_backend': args.docker_backend}
     if args.check:
-        print(json.dumps(verify_frozen(runtime=True, exact_images=args.exact_images), indent=2))
+        print(json.dumps(verify_frozen(runtime=True, **frozen_options), indent=2))
         return 0
     config = make_config(args.profile, job, args.jobs_dir, args.fixture_dir)
     if args.plan:
         print(json.dumps({'config': config, 'docker_backend': args.docker_backend,
                           'python': 'env/.venv-closeloop/bin/python', 'model_calls': 0}, indent=2))
         return 0
-    verify_frozen(runtime=True, exact_images=args.exact_images)
+    frozen_report = verify_frozen(runtime=True, **frozen_options)
     if args.profile != 'fixture':
         provider = config['agents'][0]['kwargs'].get('provider', 'openai')
         if provider == 'openai' and not Path(os.environ.get('SLE_CODEX_AUTH_FILE', '/nonexistent')).is_file():
@@ -138,7 +182,9 @@ def main(argv=None):
         out.write('\n')
     runtime_files = [Path(__file__), ROOT / 'env/closeloop/requirements.lock', ROOT / 'env/closeloop/codex/package-lock.json',
                      *CONTROLLER.glob('*.py'), *CONTROLLER.glob('harbor-compat/*.py')]
-    runtime = {'docker_backend': args.docker_backend, 'harbor_version': importlib.metadata.version('harbor'),
+    runtime = {'docker_backend': args.docker_backend, 'harbor_version': frozen_report['harbor_version'],
+               'harbor_version_frozen': frozen_report['harbor_version_frozen'],
+               'harbor_version_matches_freeze': frozen_report['harbor_version_matches_freeze'],
                'files': {str(p.relative_to(ROOT)): sha256(p) for p in sorted(runtime_files)}}
     (jobs / (job + '.runtime.json')).write_text(json.dumps(runtime, indent=2) + '\n')
     env = dict(os.environ, SLE_CLOSELOOP_BACKEND=args.docker_backend, PYTHONDONTWRITEBYTECODE='1')
