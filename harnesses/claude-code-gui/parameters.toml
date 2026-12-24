@@ -1,0 +1,87 @@
+[parameters.version]
+type = "string"
+default = "2.1.308"
+enum = ["2.1.308", "2.1.327", "2.1.353"]
+description = "Pinned native Claude Code version."
+
+[parameters.max_steps]
+type = "integer"
+default = 200
+minimum = 2
+maximum = 1000
+description = "GUI tool call budget including observe and finish; not scaled."
+
+[parameters.wall_timeout_sec]
+type = "number"
+default = 3600
+exclusive_minimum = 0
+description = "Base solve wall budget; multiplied once by gui_timeout_multiplier. No upper bound: the Harbor agent timeout must cover initialization + resolved wall + finish."
+
+[parameters.initialization_timeout_sec]
+type = "number"
+default = 1200
+exclusive_minimum = 0
+description = "Base controller initialization wait; multiplied once by gui_timeout_multiplier."
+
+[parameters.gui_timeout_multiplier]
+type = "number"
+default = 1.0
+exclusive_minimum = 0
+description = "Package-owned multiplier for GUI wall/initialization and Claude startup/tool budgets, independent of Harbor trial multiplier."
+
+[parameters.gui_history_screenshots]
+type = "integer"
+default = 6
+minimum = 1
+description = "Keep up to the most recent N screenshots in forwarded history; automatic compaction resets history."
+
+[parameters.gui_rate_limit_wait_sec]
+type = "number"
+default = 900
+minimum = 0
+description = "Per-request relay 429 wait budget; scaled once by gui_timeout_multiplier. Zero disables waiting."
+
+
+[parameters.context_window]
+type = "integer"
+default = 500000
+minimum = 100000
+maximum = 1000000
+description = "Claude automatic compaction window; known model catalog context limits still apply."
+
+[parameters.request_max_retries]
+type = "integer"
+default = 0
+minimum = 0
+description = "Claude model request retries; zero disables retries."
+
+[parameters.max_output_tokens]
+type = "integer"
+nullable = true
+minimum = 1
+description = "Native Claude output token limit."
+
+[parameters.tool_search]
+type = "boolean"
+default = false
+description = "Enable native Claude tool discovery."
+
+[parameters.reasoning_effort]
+type = "string"
+nullable = true
+enum = ["low", "medium", "high", "xhigh", "max"]
+description = "Native Claude effort override."
+
+[parameters.api_timeout_ms]
+type = "integer"
+nullable = true
+minimum = 1
+maximum = 2147483647
+description = "Optional API_TIMEOUT_MS request deadline in ms. The harness disables the runtime's socket idle timer so this configured deadline is in force. Unset uses native defaults unless the other timeout sets a request deadline; not scaled by gui_timeout_multiplier."
+
+[parameters.stream_idle_timeout_ms]
+type = "integer"
+nullable = true
+minimum = 300000
+maximum = 2147483647
+description = "Optional CLAUDE_STREAM_IDLE_TIMEOUT_MS between-event limit; minimum 300000 ms. Also sets the request deadline when api_timeout_ms is unset. The harness disables the runtime's socket idle timer so the configured request deadline is in force. Unset uses native defaults unless the other timeout sets a request deadline; not scaled by gui_timeout_multiplier."

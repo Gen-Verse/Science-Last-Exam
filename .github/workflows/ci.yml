@@ -1,0 +1,63 @@
+name: Public evaluation
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      - name: Check source and CLI contracts
+        run: |
+          uv run --frozen ruff check src tests/eval examples tests/check_cli.py tests/check_docs.py tests/smoke_wheel.py
+          uv run --frozen ruff format --check src tests/eval examples tests/check_cli.py tests/check_docs.py tests/smoke_wheel.py
+          uv run --frozen python tests/check_cli.py
+          uv run --frozen python tests/check_docs.py
+      - name: Run offline tests
+        run: uv run --frozen pytest -n auto tests/eval tests/test_preparation.py tests/test_hypothesis_discovery.py
+      - name: Inspect and install the wheel
+        run: |
+          uv build --wheel
+          zipinfo -1 dist/*.whl | tee /tmp/sle-contents
+          grep -Fxq phai_eval/cli/__init__.py /tmp/sle-contents
+          grep -Fxq phai_relay/execution/harness/exchanges.py /tmp/sle-contents
+          if grep -E '^harness/|(^|/)(control|ops|export|storage|notify|tasks|examples|harnesses|env)/' /tmp/sle-contents; then
+            exit 1
+          fi
+          uv venv /tmp/sle-wheel-venv --python 3.12
+          uv pip install --python /tmp/sle-wheel-venv/bin/python dist/*.whl
+          echo "UV_CACHE_DIR=$(uv cache dir)" >> "$GITHUB_ENV"
+      - name: Exercise the installed CLI with a local streaming model
+        env:
+          HOME: /tmp/sle-clean-home
+          SYNTHETIC_CI_KEY: sk-ci-redaction-probe-987654321
+        run: |
+          unset PYTHONPATH
+          export PATH="/tmp/sle-wheel-venv/bin:$PATH"
+          mkdir -p "$HOME" /tmp/sle-smoke-work/harnesses
+          cp -R examples tests/smoke_wheel.py /tmp/sle-smoke-work/
+          cp -R harnesses/{claude-code,codex-cli,claude-code-gui,codex-gui} /tmp/sle-smoke-work/harnesses/
+          cd /tmp/sle-smoke-work
+          python "$GITHUB_WORKSPACE/tests/check_cli.py"
+          for config in "$GITHUB_WORKSPACE"/configs/*.phai examples/*.phai; do
+            phai validate "$config" > /dev/null
+          done
+          python smoke_wheel.py
+      - name: Check trial cleanup
+        if: always()
+        run: |
+          remaining=$(docker ps -aq --filter label=phai.eval.run_id)
+          test -z "$remaining"

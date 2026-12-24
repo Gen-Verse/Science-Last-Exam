@@ -1,0 +1,4 @@
+Bundled immutable source dependencies; built with uv build --offline --sdist.
+
+phai_claude_code_harness-20.tar.gz SHA256 fbb64cfd6d03d59a5a8092d3f8684e2f5a88d2ad14cba66f60e3ba4674c6c8b7
+phai_gui_common-0.1.0.post6.tar.gz SHA256 29c338df11710036a34ca506b6ee4453dcdf46e1f8cec55df1f14663f4d5aa9e

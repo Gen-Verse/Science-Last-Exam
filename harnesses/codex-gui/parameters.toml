@@ -1,0 +1,76 @@
+[parameters.version]
+type = "string"
+default = "0.161.0"
+enum = ["0.161.0", "0.173.0", "0.179.0"]
+description = "Pinned Codex CLI version."
+
+[parameters.upstream_api]
+type = "string"
+default = "responses"
+enum = ["chat", "responses"]
+description = "Model endpoint protocol: chat uses LiteLLM Chat Completions translation; responses forwards native Responses requests."
+
+[parameters.supports_system_message]
+type = "boolean"
+default = true
+description = "Must stay true: GUI screenshots cannot use text-only translation; false is rejected."
+
+[parameters.max_steps]
+type = "integer"
+default = 200
+minimum = 2
+maximum = 1000
+description = "GUI tool call budget including observe and finish; not scaled."
+
+[parameters.wall_timeout_sec]
+type = "number"
+default = 3600
+exclusive_minimum = 0
+description = "Base solve wall budget; multiplied once by gui_timeout_multiplier. No upper bound: the Harbor agent timeout must cover initialization + resolved wall + finish."
+
+[parameters.initialization_timeout_sec]
+type = "number"
+default = 1200
+exclusive_minimum = 0
+description = "Base controller initialization wait; multiplied once by gui_timeout_multiplier."
+
+[parameters.gui_timeout_multiplier]
+type = "number"
+default = 1.0
+exclusive_minimum = 0
+description = "Package-owned multiplier for GUI wall/initialization and Codex startup/tool budgets, independent of Harbor trial multiplier."
+
+[parameters.gui_history_screenshots]
+type = "integer"
+default = 6
+minimum = 1
+description = "Keep only the most recent N screenshots in model history; preserve other parts and call ids."
+
+[parameters.gui_rate_limit_wait_sec]
+type = "number"
+default = 900
+minimum = 0
+description = "Per-request relay 429 wait budget; scaled once by gui_timeout_multiplier. Zero disables waiting."
+
+[parameters.reasoning_effort]
+type = "string"
+nullable = true
+enum = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+description = "Codex model reasoning effort; unset preserves the model default. Use medium for GPT GUI runs."
+
+[parameters.config]
+type = "object"
+nullable = true
+description = "Codex model_context_window and model_auto_compact_token_limit overrides (positive integers)."
+
+[parameters.request_max_retries]
+type = "integer"
+default = 0
+minimum = 0
+description = "Optional Codex CLI retries; relay owns 429 waiting."
+
+[parameters.stream_max_retries]
+type = "integer"
+default = 0
+minimum = 0
+description = "Optional Codex CLI retries; relay owns 429 waiting."

@@ -1,0 +1,14 @@
+schema_version = 1
+version = "claude-code-phai.20"
+agent = "claude_code_agent:PlatformClaudeCode"
+
+[runtime]
+kind = "uv"
+python = "3.12"
+lock = "uv.lock"
+
+[model]
+agent_protocol = "anthropic-messages"
+capabilities = "claude"
+protocols = ["anthropic-messages", "openai-chat"]
+connection = "anthropic"

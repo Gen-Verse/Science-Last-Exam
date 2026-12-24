@@ -1,0 +1,19 @@
+schema_version = 1
+version = "codex-gui-phai.28"
+agent = "phai_codex_gui.agent:CodexGuiAgent"
+
+[model]
+capabilities = "codex"
+protocols = ["openai-chat", "openai-responses"]
+connection = "openai"
+agent_protocol = "openai-responses"
+hooks = "phai_codex_gui.relay_hooks:create"
+
+[self_check]
+empty_agent = "phai_codex_gui.empty:EmptyGuiAgent"
+no_reference = "GUI tasks have no verified reference solution; only the empty check applies"
+
+[runtime]
+kind = "uv"
+python = "3.12"
+lock = "uv.lock"

@@ -1,0 +1,38 @@
+[project]
+name = "phai-claude-code-harness"
+dynamic = ["version"]
+description = "Pinned Claude Code native Messages runtime for Harbor"
+requires-python = ">=3.12,<3.13"
+dependencies = ["harbor==0.23.0", "litellm[mcp]==1.108.12"]
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "phai-harness.toml" }]
+package = true
+# litellm 1.108.12 keeps PR #45177 (no empty message item on a role-less first chunk) and adds
+# _route_tool_calls, which splits a multi-tool-call chunk so parallel calls stay separate blocks.
+# 1.109 moved the Anthropic adapter out of llms/anthropic/pass_through/adapters/, so stay on 1.108.x.
+# Use wheels, not a Rust source build.
+no-build-package = ["litellm"]
+
+[dependency-groups]
+dev = ["pytest==8.4.2"]
+
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["phai_claude_runtime"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"phai-harness.toml" = "phai_claude_runtime/phai-harness.toml"
+"claude_code_agent.py" = "claude_code_agent.py"
+
+"parameters.toml" = "phai_claude_runtime/parameters.toml"
+
+[tool.hatch.build.targets.sdist]
+include = ["phai-harness.toml", "phai_claude_runtime", "claude_code_agent.py", "parameters.toml", "pyproject.toml"]
+
+[tool.hatch.version]
+path = "phai-harness.toml"
+pattern = '(?m)^version = ".*-phai\.(?P<version>\d+)"$'

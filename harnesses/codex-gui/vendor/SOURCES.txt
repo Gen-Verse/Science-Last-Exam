@@ -1,0 +1,4 @@
+Bundled immutable source dependencies; built with uv build --offline --sdist.
+
+phai_codex_cli_harness-24.tar.gz SHA256 0ea76988538025dcb1668126ec9b132b580203fd7983fa1468b5a49f47f5eaa0
+phai_gui_common-0.1.0.post6.tar.gz SHA256 29c338df11710036a34ca506b6ee4453dcdf46e1f8cec55df1f14663f4d5aa9e

@@ -1,0 +1,19 @@
+schema_version = 1
+version = "claude-code-gui-phai.29"
+agent = "phai_claude_gui.agent:ClaudeCodeGuiAgent"
+
+[runtime]
+kind = "uv"
+python = "3.12"
+lock = "uv.lock"
+
+[model]
+capabilities = "claude"
+protocols = ["anthropic-messages", "openai-chat"]
+connection = "anthropic"
+agent_protocol = "anthropic-messages"
+hooks = "phai_claude_gui.relay_hooks:create"
+
+[self_check]
+empty_agent = "phai_claude_gui.empty:EmptyGuiAgent"
+no_reference = "GUI tasks have no verified reference solution; only the empty check applies"

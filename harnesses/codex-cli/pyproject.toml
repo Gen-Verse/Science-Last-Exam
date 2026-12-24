@@ -1,0 +1,37 @@
+[project]
+name = "phai-codex-cli-harness"
+dynamic = ["version"]
+description = "Pinned Codex CLI with relay protocol translation for Harbor"
+requires-python = ">=3.12,<3.13"
+dependencies = ["harbor==0.23.0", "litellm[mcp]==1.108.12"]
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "phai-harness.toml" }]
+package = true
+# litellm 1.108.12 keeps PR #45177 (no empty message item on a role-less first chunk) and adds
+# _route_tool_calls, which splits a multi-tool-call chunk so parallel calls stay separate blocks.
+# 1.109 moved the Anthropic adapter out of llms/anthropic/pass_through/adapters/, so stay on 1.108.x.
+# Use wheels, not a Rust source build.
+no-build-package = ["litellm"]
+
+[dependency-groups]
+dev = ["pytest==8.4.2"]
+
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["phai_codex_runtime"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"codex_agent.py" = "codex_agent.py"
+"phai-harness.toml" = "phai_codex_runtime/phai-harness.toml"
+"parameters.toml" = "phai_codex_runtime/parameters.toml"
+
+[tool.hatch.build.targets.sdist]
+include = ["codex_agent.py", "phai-harness.toml", "phai_codex_runtime", "parameters.toml", "pyproject.toml"]
+
+[tool.hatch.version]
+path = "phai-harness.toml"
+pattern = '(?m)^version = ".*-phai\.(?P<version>\d+)"$'

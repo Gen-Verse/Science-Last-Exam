@@ -1,0 +1,38 @@
+[project]
+name = "phai-codex-gui"
+dynamic = ["version"]
+description = "Worker-side Codex with the ScienceBench GUI MCP server"
+requires-python = ">=3.12,<3.13"
+dependencies = ["phai-codex-cli-harness==24", "phai-gui-common==0.1.0.post6", "httpx==0.28.1", "toml==0.10.2", "tomli-w==1.2.0"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+phai-gui-common = { path = "vendor/phai_gui_common-0.1.0.post6.tar.gz" }
+phai-codex-cli-harness = { path = "vendor/phai_codex_cli_harness-24.tar.gz" }
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "phai-harness.toml" }]
+no-build-package = ["litellm"]
+
+[dependency-groups]
+dev = ["pytest==8.4.2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/phai_codex_gui"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["vendor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.hatch.version]
+path = "phai-harness.toml"
+pattern = '(?m)^version = ".*-phai\.(?P<version>\d+)"$'
+
+[tool.hatch.build.targets.wheel.force-include]
+"phai-harness.toml" = "phai_codex_gui/phai-harness.toml"

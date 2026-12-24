@@ -1,0 +1,73 @@
+[parameters.version]
+type = "string"
+default = "2.1.308"
+enum = ["2.1.308", "2.1.327", "2.1.353"]
+description = "Pinned native Claude Code version."
+
+[parameters.subagents]
+type = "boolean"
+default = false
+description = "Allow the CLI to spawn subagents."
+
+[parameters.max_turns]
+type = "integer"
+nullable = true
+minimum = 1
+description = "Optional maximum Claude turns; native default when omitted."
+
+[parameters.max_output_tokens]
+type = "integer"
+nullable = true
+minimum = 1
+description = "Explicit native output token limit; omission preserves Claude default."
+
+[parameters.tool_search]
+type = "boolean"
+default = false
+description = "Enable native Claude tool discovery."
+
+[parameters.max_thinking_tokens]
+type = "integer"
+nullable = true
+minimum = 0
+description = "MAX_THINKING_TOKENS override; adaptive thinking may ignore this budget."
+
+[parameters.reasoning_effort]
+type = "string"
+nullable = true
+enum = ["low", "medium", "high", "xhigh", "max"]
+description = "Native Claude effort override."
+
+[parameters.context_window]
+type = "integer"
+default = 500000
+minimum = 100000
+maximum = 1000000
+description = "Context and auto compaction window in tokens; recognized models retain their catalog hard limit."
+
+[parameters.max_retries]
+type = "integer"
+default = 10
+minimum = 0
+maximum = 10
+description = "Bounded native request retries, excluding the first attempt."
+
+[parameters.permission_mode]
+type = "string"
+default = "bypassPermissions"
+enum = ["manual", "auto", "acceptEdits", "bypassPermissions", "dontAsk", "plan"]
+description = "Claude native permissions in the isolated task container."
+
+[parameters.api_timeout_ms]
+type = "integer"
+nullable = true
+minimum = 1
+maximum = 2147483647
+description = "Optional API_TIMEOUT_MS request deadline in ms. The harness disables the runtime's socket idle timer so this configured deadline is in force."
+
+[parameters.stream_idle_timeout_ms]
+type = "integer"
+nullable = true
+minimum = 300000
+maximum = 2147483647
+description = "Optional CLAUDE_STREAM_IDLE_TIMEOUT_MS between-event limit; minimum 300000 ms. Also sets the request deadline when api_timeout_ms is unset. The harness disables the runtime's socket idle timer so the configured request deadline is in force."

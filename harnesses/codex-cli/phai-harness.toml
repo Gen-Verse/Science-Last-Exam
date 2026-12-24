@@ -1,0 +1,18 @@
+schema_version = 1
+version = "codex-cli-phai.24"
+agent = "codex_agent:PlatformCodex"
+
+[model]
+agent_protocol = "openai-responses"
+capabilities = "codex"
+protocols = ["openai-chat", "openai-responses"]
+connection = "openai"
+
+[runtime]
+kind = "uv"
+lock = "uv.lock"
+
+[reasoning_evidence]
+kind = "encrypted_content"
+model_prefixes = ["gpt-", "claude-"]
+when_kwargs = { upstream_api = "responses" }

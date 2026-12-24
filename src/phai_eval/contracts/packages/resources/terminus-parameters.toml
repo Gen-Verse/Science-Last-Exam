@@ -1,0 +1,124 @@
+[parameters.max_turns]
+type = "integer"
+description = "Maximum agent turns. Omit for no practical limit."
+nullable = true
+
+[parameters.parser_name]
+type = "string"
+description = "Response parser (json or xml)."
+default = "json"
+
+[parameters.api_base]
+type = "string"
+description = "LLM API base URL."
+nullable = true
+
+[parameters.temperature]
+type = "number"
+description = "Sampling temperature. Omit to use the backend default."
+nullable = true
+
+[parameters.reasoning_effort]
+type = "string"
+description = "Reasoning effort level."
+nullable = true
+
+[parameters.collect_rollout_details]
+type = "boolean"
+description = "Collect token IDs and logprobs."
+default = false
+
+[parameters.session_id]
+type = "string"
+description = "Agent session ID."
+nullable = true
+
+[parameters.enable_summarize]
+type = "boolean"
+description = "Enable context summarization."
+default = true
+
+[parameters.proactive_summarization_threshold]
+type = "integer"
+description = "Free-token threshold for proactive summarization. 0 disables it."
+default = 8000
+
+[parameters.max_thinking_tokens]
+type = "integer"
+description = "Max thinking tokens (min 1024)."
+nullable = true
+
+[parameters.model_info]
+type = "object"
+description = "LiteLLM model info for custom models."
+nullable = true
+
+[parameters.trajectory_config]
+type = "object"
+description = "Trajectory options (raw_content, linear_history)."
+nullable = true
+
+[parameters.tmux_pane_width]
+type = "integer"
+description = "Starting tmux pane width."
+default = 160
+
+[parameters.tmux_pane_height]
+type = "integer"
+description = "Starting tmux pane height."
+default = 40
+
+[parameters.store_all_messages]
+type = "boolean"
+description = "Store full chat messages in trial metadata."
+default = false
+
+[parameters.record_terminal_session]
+type = "boolean"
+description = "Capture asciinema terminal recordings."
+default = true
+
+[parameters.interleaved_thinking]
+type = "boolean"
+description = "Include reasoning in subsequent chat turns."
+default = false
+
+[parameters.suppress_max_turns_warning]
+type = "boolean"
+description = "Suppress the max_turns limit warning."
+default = false
+
+[parameters.use_responses_api]
+type = "boolean"
+description = "Use the OpenAI Responses API."
+default = false
+
+[parameters.llm_backend]
+type = "string"
+description = "LLM backend (litellm or tinker)."
+default = "litellm"
+
+[parameters.llm_kwargs]
+type = "object"
+description = "Extra LLM constructor kwargs."
+nullable = true
+
+[parameters.llm_call_kwargs]
+type = "object"
+description = "Extra LLM call kwargs (e.g. extra_body)."
+nullable = true
+
+[parameters.session_id_headers]
+type = "array"
+description = "HTTP headers that receive the session ID."
+nullable = true
+
+[parameters.episodes]
+type = "integer"
+nullable = true
+description = "Legacy alias for max_turns."
+
+[parameters.max_episodes]
+type = "integer"
+nullable = true
+description = "Legacy alias for max_turns."
