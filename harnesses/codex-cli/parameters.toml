@@ -1,0 +1,61 @@
+[parameters.upstream_api]
+type = "string"
+default = "responses"
+enum = ["chat", "responses"]
+description = "Upstream API: Chat Completions conversion or native Responses."
+
+[parameters.request_max_retries]
+type = "integer"
+default = 0
+minimum = 0
+description = "Codex HTTP request retry limit."
+
+[parameters.stream_max_retries]
+type = "integer"
+default = 0
+minimum = 0
+description = "Codex streaming response retry limit."
+
+[parameters.supports_system_message]
+type = "boolean"
+default = true
+description = "Whether the upstream chat template accepts system messages."
+
+[parameters.version]
+type = "string"
+default = "0.161.0"
+enum = ["0.161.0", "0.173.0", "0.179.0"]
+description = "Pinned Codex CLI version."
+
+[parameters.subagents]
+type = "boolean"
+default = true
+description = "Allow the CLI to spawn subagents."
+
+[parameters.reasoning_effort]
+type = "string"
+nullable = true
+enum = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+description = "Codex model reasoning effort."
+
+[parameters.reasoning_summary]
+type = "string"
+nullable = true
+enum = ["auto", "concise", "detailed", "none"]
+description = "Codex model reasoning summary mode."
+
+[parameters.web_search]
+type = "string"
+nullable = true
+enum = ["disabled", "cached", "live"]
+description = "Harbor Codex web search option; the platform forces disabled."
+
+[parameters.prompt_template_path]
+type = "string"
+nullable = true
+description = "Optional worker-local Jinja2 prompt template path."
+
+[parameters.config]
+type = ["object", "string"]
+nullable = true
+description = "Inline native Codex configuration. Context and compaction limits are passed through when authored; otherwise Codex uses its own defaults."

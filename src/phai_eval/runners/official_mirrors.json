@@ -1,0 +1,23 @@
+{
+  "PHAI_MIRROR_APT_DEBIAN": "http://deb.debian.org/debian",
+  "PHAI_MIRROR_APT_DEBIAN_SECURITY": "http://deb.debian.org/debian-security",
+  "PHAI_MIRROR_APT_UBUNTU": "http://archive.ubuntu.com/ubuntu",
+  "PHAI_MIRROR_APT_UBUNTU_SECURITY": "http://security.ubuntu.com/ubuntu",
+  "PHAI_MIRROR_FILES_BIOCONDA": "https://conda.anaconda.org/bioconda",
+  "PHAI_MIRROR_FILES_BIOCONDUCTOR": "https://bioconductor.org",
+  "PHAI_MIRROR_FILES_CONDA_FORGE": "https://conda.anaconda.org/conda-forge",
+  "PHAI_MIRROR_FILES_CRAN": "https://cloud.r-project.org",
+  "PHAI_MIRROR_FILES_CRAN_POSIT": "https://packagemanager.posit.co/cran",
+  "PHAI_MIRROR_FILES_ELAN": "https://github.com/leanprover/elan/releases/download",
+  "PHAI_MIRROR_FILES_FREECAD": "https://github.com/FreeCAD/FreeCAD/releases/download",
+  "PHAI_MIRROR_FILES_GO_SUMDB": "https://sum.golang.org",
+  "PHAI_MIRROR_FILES_JULIA": "https://julialang-s3.julialang.org",
+  "PHAI_MIRROR_FILES_PARAVIEW": "https://www.paraview.org",
+  "PHAI_MIRROR_FILES_PYTORCH": "https://download-r2.pytorch.org/whl",
+  "PHAI_MIRROR_FILES_QEMU": "https://download.qemu.org",
+  "PHAI_MIRROR_FILES_RUSTUP": "https://static.rust-lang.org",
+  "PHAI_MIRROR_GO": "https://proxy.golang.org",
+  "PHAI_MIRROR_HUGGINGFACE": "https://huggingface.co",
+  "PHAI_MIRROR_NPM": "https://registry.npmjs.org",
+  "PHAI_MIRROR_PYPI": "https://pypi.org/simple"
+}

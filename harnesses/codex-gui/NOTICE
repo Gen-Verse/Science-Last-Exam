@@ -1,0 +1,10 @@
+The ScienceBench GUI MCP derivative and its provenance now live in harnesses/gui-common
+(see its NOTICE); this package depends on phai-gui-common.
+Local platform integration code lives in src/phai_codex_gui.
+
+vendor/phai_codex_cli_harness-0.1.0.post18.tar.gz is the explicit source dependency
+built from this repository's harnesses/codex-cli. It supplies the shared Codex
+archive/hash/installer and runtime parameters. vendor/phai_gui_common-0.1.0.post2.tar.gz is
+built from harnesses/gui-common. See vendor/SOURCES.txt for the build command and
+integrity records. Both are bundled so a published GUI snapshot is self-contained and
+never imports an undeclared sibling checkout.

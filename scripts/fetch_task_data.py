@@ -48,7 +48,7 @@ def main():
         wanted = [m for m in members if m['dataset'] == kind]
         missing = [m for m in wanted if not intact(ROOT / m['path'], m)]
         repo = release['datasets'][kind]
-        revision = args.revision or release['revisions'][kind]
+        revision = args.revision or (release['revisions'][kind] if 'revisions' in release else 'main')
         if not missing:
             print(f'{kind}: all {len(wanted)} files present ({repo})')
             continue
