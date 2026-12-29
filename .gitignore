@@ -1,3 +1,6 @@
+/prepare_public.py
+/sle-public/
+/.sle-cache/
 __pycache__/
 *.pyc
 .venv/

@@ -9,6 +9,9 @@ agent = "mini"
 [harness.kwargs]
 version = "2.4.6"
 
+[harness.harbor.trial]
+environment_build_timeout_multiplier = 4.0
+
 [model]
 provider = "openai-chat"
 name = "Qwen/Qwen2.5-Coder-32B-Instruct"

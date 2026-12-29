@@ -10,6 +10,9 @@ path = "../harnesses/codex-cli"
 version = "0.173.0"
 upstream_api = "responses"
 
+[harness.harbor.trial]
+environment_build_timeout_multiplier = 4.0
+
 [model]
 provider = "openai-responses"
 name = "gpt-5.4"

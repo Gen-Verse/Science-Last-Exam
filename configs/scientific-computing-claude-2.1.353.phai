@@ -9,6 +9,9 @@ path = "../harnesses/claude-code"
 [harness.kwargs]
 version = "2.1.353"
 
+[harness.harbor.trial]
+environment_build_timeout_multiplier = 4.0
+
 [model]
 provider = "anthropic-messages"
 name = "claude-sonnet-4-6"

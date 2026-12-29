@@ -13,6 +13,7 @@ wall_timeout_sec = 3600
 gui_timeout_multiplier = 1.5
 
 [harness.harbor.trial]
+environment_build_timeout_multiplier = 4.0
 timeout_multiplier = 1.5
 
 [model]
