@@ -57,6 +57,19 @@ ARCHIVES = {
             "codex-path/rg",
         ),
     },
+    "0.180.0": {
+        "path": "/@openai/codex/-/codex-0.180.0-linux-x64.tgz",
+        "sha512": (
+            "27834356eb39a264c22bea2737e6bc28551c5e63f675d737141fc53e292b1907"
+            "c8539789c8c67fe60bb96efa78f7ef696dbbf1d98c0ee950ccaa64fe6ab73242"
+        ),
+        "binaries": (
+            "codex-resources/bwrap",
+            "bin/codex",
+            "bin/codex-code-mode-host",
+            "codex-path/rg",
+        ),
+    },
 }
 _ORIGIN = "https://registry.npmjs.org"
 _NATIVE = Path("package/vendor/x86_64-unknown-linux-musl")

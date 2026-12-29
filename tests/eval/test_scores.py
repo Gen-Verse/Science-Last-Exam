@@ -142,3 +142,20 @@ def test_task_metadata_is_a_fallback_for_the_declared_scope():
     assert scoped["passed"] == 0
     trial["result"]["verifier_result"]["rewards"]["grader_error"] = 1
     assert score_row(trial)["category"] == "grader_error"
+
+
+def test_standalone_invalid_pass_flags_preserve_evidence():
+    for flags in ({"passed": 2}, {"passed": 1, "pass": 0}):
+        row = score_row({**_trial("a", reward=1, **flags), "metadata": {}})
+        assert row["category"] == "grader_error"
+        assert row["metrics"] == {"reward": 1, **flags}
+        assert row["passed"] is None
+
+
+def test_standalone_fallback_requires_explicit_policy():
+    trial = {**_trial("a", reward=0.6), "metadata": {}}
+    assert "passed" not in score_row(trial)
+    trial["metadata"]["pass_policy"] = "fallback_60_percent"
+    assert score_row(trial)["passed"] == 1
+    trial["result"]["verifier_result"]["rewards"]["passed"] = 0
+    assert score_row(trial)["passed"] == 0

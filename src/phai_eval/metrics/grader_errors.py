@@ -29,7 +29,7 @@ def is_grader_error(receipt, metrics=None):
     """
     if receipt.get("failed_phase") == "environment_setup":
         return False
-    if is_judge_error(receipt):
+    if is_judge_error(receipt) or (metrics or {}).get("invalid_pass_flags"):
         return True
     if (receipt.get("reward_source") or {}).get("status") == "failed" and not any(
         stage.get("agent_exception_type")
@@ -66,12 +66,22 @@ def harbor_metrics(receipt, metrics, scope=None):
         "primary": primary,
         "grader_error": (metrics or {}).get("grader_error") or default_error,
     }
-    if {"pass_operator", "pass_at", "pass_metric"} & metadata.keys():
+    if resolved.get("success"):
+        resolved["success"] = {"metric": primary, **resolved["success"]}
+    elif {"pass_operator", "pass_at", "pass_metric"} & metadata.keys():
         resolved["success"] = Comparison(
             metric=metadata.get("pass_metric", primary),
             op=metadata.get("pass_operator", ">="),
             threshold=metadata.get("pass_at", 1),
         ).model_dump()
-    elif resolved.get("success"):
-        resolved["success"] = {"metric": primary, **resolved["success"]}
+    else:
+        rewards = verifier_rewards(receipt)
+        flags = [key for key in ("passed", "pass", "equivalence_pass") if key in rewards]
+        if flags:
+            value = rewards[flags[0]]
+            if value not in (0, 1) or any(rewards[key] != value for key in flags):
+                resolved["invalid_pass_flags"] = True
+            resolved["success"] = Comparison(metric=flags[0], op="==", threshold=1).model_dump()
+        elif metadata.get("pass_policy") == "fallback_60_percent":
+            resolved["success"] = Comparison(metric=primary, op=">=", threshold=0.6).model_dump()
     return resolved

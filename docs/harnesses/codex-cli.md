@@ -11,7 +11,7 @@ Point `[harness]` at the bundled package directory:
 path = "harnesses/codex-cli"
 
 [harness.kwargs]
-version = "0.173.0"
+version = "0.180.0"
 
 [harness.harbor.agent]
 override_setup_timeout_sec = 1200
@@ -51,7 +51,7 @@ For chat templates that reject mid-turn `system` roles, set `supports_system_mes
 override_setup_timeout_sec = 1200
 
 [harness.kwargs]
-version = "0.173.0"
+version = "0.180.0"
 upstream_api = "chat"
 supports_system_message = false
 
@@ -78,7 +78,7 @@ The table below lists defaults and advisory documentation rather than an allowli
 | `request_max_retries` | integer | `0` | Codex HTTP request retry limit. |
 | `stream_max_retries` | integer | `0` | Codex streaming response retry limit. |
 | `supports_system_message` | boolean | `true` | Whether the upstream chat template accepts system messages. |
-| `version` | string | `0.161.0` | Pinned Codex CLI version. Options include `0.161.0`, `0.173.0`, `0.179.0`. |
+| `version` | string | `0.161.0` | Pinned Codex CLI version. Options include `0.161.0`, `0.173.0`, `0.179.0`, `0.180.0`. |
 | `subagents` | boolean | `true` | Allow the CLI to spawn subagents. |
 | `reasoning_effort` | string / unset | `unset` | Codex model reasoning effort. Options include `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. |
 | `reasoning_summary` | string / unset | `unset` | Codex model reasoning summary mode. |

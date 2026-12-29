@@ -24,7 +24,7 @@ description = "Whether the upstream chat template accepts system messages."
 [parameters.version]
 type = "string"
 default = "0.161.0"
-enum = ["0.161.0", "0.173.0", "0.179.0"]
+enum = ["0.161.0", "0.173.0", "0.179.0", "0.180.0"]
 description = "Pinned Codex CLI version."
 
 [parameters.subagents]

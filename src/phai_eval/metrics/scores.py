@@ -85,6 +85,14 @@ def _record_metrics(row, receipt, metrics, scope, native, rollout):
         values = verifier_rewards(receipt)
         row["metrics"] = dict(values)
         if rule := metrics.get("success"):
+            if not scope:
+                row["metadata"] = {
+                    **(receipt.get("metadata") or {}),
+                    "raw_metric": metrics["primary"],
+                    "pass_metric": rule["metric"],
+                    "pass_operator": rule["op"],
+                    "pass_at": rule["threshold"],
+                }
             row["success"] = rule
             row["passed"] = None
             if category == FailureCategory.SCORED:

@@ -132,3 +132,43 @@ def test_conjunction_checks_every_scored_sample():
         assert not check_scores({"category": category, "reward": 0})
     samples[0]["status"] = "unscored"
     assert not check_scores({"metric_samples": samples}, scope)
+
+
+def test_standalone_verifier_metrics_and_pass_rules(tmp_path):
+    cases = {
+        "declared": (
+            'raw_metric="score"\npass_metric="scientific_pass"',
+            {"score": 0.6109, "scientific_pass": 0},
+        ),
+        "threshold": ('pass_at=0.75\npass_operator=">"', {}),
+        "flag": ("", {"passed": 0}),
+        "alternate": ("", {"pass": 0}),
+        "equivalence": ("", {"equivalence_pass": 1}),
+    }
+    for name, (metadata, _) in cases.items():
+        _task(tmp_path, name, metadata)
+    (tmp_path / "demo.phai").write_text('[benchmark]\npath="."')
+
+    async def trial(payload):
+        return _receipt(reward=0.75, loss=0.15, **cases[payload["task_id"]][1])
+
+    summary, results = _run(tmp_path, trial, expected=1)
+    rows = {row["task_id"]: row for row in results["results"]}
+    assert rows["declared"]["score"] == 0.6109
+    for key, (_, values) in cases.items():
+        row = rows[key]
+        assert row["success"] is True
+        assert row["metrics"] == {"reward": 0.75, "loss": 0.15, **values}
+        assert row["passed"] == int(key == "equivalence")
+        assert row["matched"] == (key != "equivalence")
+        assert (
+            row["metadata"]["pass_metric"]
+            == {
+                "declared": "scientific_pass",
+                "threshold": "reward",
+                "flag": "passed",
+                "alternate": "pass",
+                "equivalence": "equivalence_pass",
+            }[key]
+        )
+    assert summary["metrics"]["overall"]["pass@k"]["1"] == 0.2

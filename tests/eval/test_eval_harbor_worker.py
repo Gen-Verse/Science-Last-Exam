@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import threading
 from contextlib import nullcontext
 from functools import partial
@@ -309,6 +310,30 @@ async def _setup_scope(agent):
 def test_only_installed_agent_setup_receives_temporary_network_access(agent):
     pytest.importorskip("harbor")
     asyncio.run(_setup_scope(agent))
+
+
+def test_codex_cli_versions_select_distinct_verified_archives():
+    from phai_eval.contracts.packages.evaluation_parameters import read_parameters
+
+    root = Path(__file__).resolve().parents[2] / "harnesses/codex-cli"
+    versions = read_parameters(root / "parameters.toml")["version"]
+    with worker._package_imports(root):
+        from phai_codex_runtime import archive
+
+        assert archive.CODEX_VERSION == versions["default"]
+        assert set(archive.ARCHIVES) == set(versions["enum"])
+        digests = set()
+        for version in versions["enum"]:
+            spec = archive.archive_spec(version)
+            assert Path(spec["path"]).name == f"codex-{version}-linux-x64.tgz"
+            assert re.fullmatch(r"[0-9a-f]{128}", spec["sha512"])
+            assert {"bin/codex", "bin/codex-code-mode-host", "codex-path/rg"} <= set(
+                spec["binaries"]
+            )
+            command = archive.codex_archive_download_command(version)
+            assert spec["path"] in command and spec["sha512"] in command
+            digests.add(spec["sha512"])
+        assert len(digests) == len(versions["enum"])
 
 
 @pytest.mark.parametrize("package", ["codex-cli", "claude-code"])
