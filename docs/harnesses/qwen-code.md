@@ -27,6 +27,7 @@ auth_env = "DASHSCOPE_API_KEY"
 ## Provisioning and Isolated Execution
 
 - **Offline bundle upload**: The host worker downloads and verifies the pinned Node.js and `@qwen-code/qwen-code` archives, packs them into a self-contained tarball, and uploads it into `/opt/phai-qwen/<version>/` (falling back automatically to `/tmp/phai-qwen/<version>/` on read-only root filesystems). Task containers need neither Node/npm nor outbound internet access.
+- **Container memory**: On high-RAM hosts, allocate at least `2048` MiB (`memory_mb = 2048`) to task containers running `qwen-code` on Node.js 24 so V8 heap sizing does not hit cgroup OOM limits.
 - **Safe mode**: `safe_mode = true` (default) passes `--safe-mode` to disable hooks, extensions, skills, and MCP servers inside the task container.
 
 ## Parameters
