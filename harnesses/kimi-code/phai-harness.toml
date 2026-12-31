@@ -1,0 +1,13 @@
+schema_version = 1
+version = "kimi-code-phai.1"
+agent = "kimi_code_agent:PlatformKimiCode"
+
+[runtime]
+kind = "uv"
+python = "3.12"
+lock = "uv.lock"
+
+[model]
+agent_protocol = "anthropic-messages"
+protocols = ["anthropic-messages", "openai-chat"]
+connection = "anthropic"

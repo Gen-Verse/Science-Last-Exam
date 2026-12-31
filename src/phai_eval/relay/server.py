@@ -14,7 +14,11 @@ from urllib.parse import urlsplit
 import h11
 import httpx
 
-from phai_eval.contracts.models.model_protocols import get_agent_protocol, get_protocol
+from phai_eval.contracts.models.model_protocols import (
+    GeminiProtocol,
+    get_agent_protocol,
+    get_protocol,
+)
 from phai_eval.relay.capture import ModelRelayCapture
 from phai_eval.sdk.chat_sse import MAX_READ_TIMEOUT_SEC, socket_timeout, streaming_payload
 from phai_eval.sdk.constants import MODEL_RELAY_TOKEN_PREFIX
@@ -111,7 +115,7 @@ class ModelRelay:
     def _role(self, headers):
         scheme, _, token = headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer":
-            token = headers.get("x-api-key")
+            token = headers.get("x-api-key") or headers.get("x-goog-api-key")
         with self._lock:
             return self._tokens.get(token)
 
@@ -154,8 +158,10 @@ class ModelRelay:
                 if not role:
                     self.capture.reject(role)
                     return await request.reject(401, "Invalid relay token")
-                path = urlsplit(event.target.decode("ascii")).path
-                if event.method != b"POST" or path not in _ROUTES:
+                target = urlsplit(event.target.decode("ascii"))
+                path = target.path
+                gemini_route = GeminiProtocol.matches_path(path)
+                if event.method != b"POST" or (path not in _ROUTES and gemini_route is None):
                     self.capture.reject(role)
                     return await request.reject(404, "Unknown endpoint")
                 body = await request.body()
@@ -164,7 +170,9 @@ class ModelRelay:
             if not role:
                 self.capture.reject(role)
                 return request.error(401, "Invalid relay token")
-            await self._dispatch(request, role, path, body)
+            await self._dispatch(
+                request, role, path, body, query=target.query, gemini_route=gemini_route
+            )
         except (ValueError, RecursionError, h11.RemoteProtocolError):
             self.capture.reject(role)
             request.error(400, "Invalid model request")
@@ -177,26 +185,36 @@ class ModelRelay:
         finally:
             writer.close()
 
-    async def _dispatch(self, client, role, path, body):
+    async def _dispatch(self, client, role, path, body, *, query="", gemini_route=None):
         model, protocol, url, key = self._models[role]
-        if model.get("agent_protocol", _ROUTES[path]) != _ROUTES[path]:
+        route_protocol = "google-gemini" if gemini_route is not None else _ROUTES[path]
+        if model.get("agent_protocol", route_protocol) != route_protocol:
             self.capture.reject(role)
             return client.error(400, "Unexpected agent protocol")
-        agent = get_agent_protocol(protocol.name, _ROUTES[path])
+        agent = get_agent_protocol(protocol.name, route_protocol)
         session = self._sessions.get(role)
         expected = model.get("expected_model", model["name"])
         enforce = model.get("enforce_model", self.enforce_model or "expected_model" in model)
         if agent != protocol:
             self.capture.translation(role)
-        # Legacy Chat clients use placeholder names. Protocol agents can switch
-        # subagent models, so an explicit name must agree with the binding.
-        requested = body.get("model", None if enforce else expected)
-        if requested != expected and (enforce or session or agent.name != "openai-chat"):
-            self.capture.reject(role)
-            self.capture.translation(role, "ModelMismatch")
-            return client.error(400, "Model must match trial binding", "ModelMismatch")
+        if gemini_route is not None:
+            requested, action = gemini_route
+            if requested != expected and enforce:
+                self.capture.reject(role)
+                self.capture.translation(role, "ModelMismatch")
+                return client.error(400, "Model must match trial binding", "ModelMismatch")
+            url = f"{url}/{model['name']}{action}" + (f"?{query}" if query else "")
+            chat = dict(body)
+        else:
+            # Legacy Chat clients use placeholder names. Protocol agents can switch
+            # subagent models, so an explicit name must agree with the binding.
+            requested = body.get("model", None if enforce else expected)
+            if requested != expected and (enforce or session or agent.name != "openai-chat"):
+                self.capture.reject(role)
+                self.capture.translation(role, "ModelMismatch")
+                return client.error(400, "Model must match trial binding", "ModelMismatch")
+            chat = {**body, "model": model["name"]}
         bridge = None
-        chat = {**body, "model": model["name"]}
         if agent != protocol:
             translation = import_module("phai_eval.relay.translation")
         try:

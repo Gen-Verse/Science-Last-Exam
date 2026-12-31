@@ -11,7 +11,7 @@ import subprocess
 import sys
 import zlib
 from contextlib import contextmanager
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,10 +30,39 @@ from platformdirs import user_cache_path
 
 from phai_eval.contracts.base.merge import merge
 from phai_eval.contracts.images.dockerfile import dockerfile_arg_names
+from phai_eval.contracts.packages.gpu_passthrough import (
+    gpu_device_reservation,
+    parse_visible_gpu_ids,
+    task_gpu_count,
+)
 from phai_eval.runners.build_args import OFFICIAL_MIRRORS as OFFICIAL_MIRRORS
 from phai_eval.runners.build_args import build_args
 from phai_eval.runners.constants import RUN_LABEL
+from phai_eval.runners.docker_upload import DockerUploadEnvironment
 from phai_eval.runners.gui_controller import consume_control_network
+
+
+def _clean_authored_doc(doc: dict, environment_dir: Path) -> dict:
+    cleaned = deepcopy(doc)
+    services = cleaned.get("services")
+    if isinstance(services, dict):
+        if isinstance(services.get("main"), dict):
+            services["main"].pop("deploy", None)
+        for service in services.values():
+            if not isinstance(service, dict) or "build" not in service:
+                continue
+            build = service["build"]
+            if isinstance(build, str):
+                service["build"] = str((environment_dir / build).resolve())
+            elif isinstance(build, dict) and isinstance(build.get("context"), str):
+                build["context"] = str((environment_dir / build["context"]).resolve())
+    return cleaned
+
+
+def _local_gpu_device_ids(gpu_count: int) -> list[str]:
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        return parse_visible_gpu_ids(os.environ, gpu_count)
+    return [str(index) for index in range(gpu_count)]
 
 
 def _build_source(root: Path, build: str | dict) -> str:
@@ -189,7 +218,7 @@ def trial_network(run_id: str, root: Path):
         _docker("network", "rm", internal, check=False)
 
 
-class LocalDockerEnvironment(DockerEnvironment):
+class LocalDockerEnvironment(DockerUploadEnvironment):
     def __init__(
         self,
         *args,
@@ -199,18 +228,29 @@ class LocalDockerEnvironment(DockerEnvironment):
         internal_network=None,
         public_network=None,
         verifier_control_network=None,
+        verifier_upload_tests=False,
         **kwargs,
     ):
         self._sidecar_image = sidecar_image
         self._internal_network = internal_network
         self._public_network = public_network
         self._verifier_control_network = verifier_control_network
+        self._verifier_upload_tests = bool(verifier_upload_tests)
         self._local_mounts = local_mounts
         self._labels = {RUN_LABEL: run_id}
         self._overlay = None
         self._public = False
         self._owns_control = False
+        self._replaces_authored = False
         super().__init__(*args, **kwargs)
+
+    @property
+    def _is_separate_verifier(self) -> bool:
+        return self.environment_dir.name == "tests" and "__verifier__" in self.session_id
+
+    @property
+    def _verifier_uploads_tests(self) -> bool:
+        return self._verifier_upload_tests
 
     def _requires_egress_control(self, **kwargs):
         # The verifier policy includes a run-specific relay endpoint, which
@@ -269,9 +309,7 @@ class LocalDockerEnvironment(DockerEnvironment):
         doc = yaml.safe_load(authored.read_text()) if authored.exists() else {}
         # Harbor reuses the agent's kwargs for a separate verifier, whose
         # tests/ Compose file can omit services already validated on the agent.
-        separate_verifier = (
-            self.environment_dir.name == "tests" and "__verifier__" in self.session_id
-        )
+        separate_verifier = self._is_separate_verifier
         control = self._verifier_control_network if separate_verifier else None
         self._owns_control = consume_control_network(doc or {}, control)
         services = {"main": {}, **(doc or {}).get("services", {})}
@@ -279,11 +317,14 @@ class LocalDockerEnvironment(DockerEnvironment):
             "networks" in service or "network_mode" in service for service in services.values()
         ):
             raise ValueError("Task-defined Compose networks cannot enforce local phase isolation")
+        gpu_count = task_gpu_count(self._effective_gpus, doc or None)
+        authored_deploy = bool((doc or {}).get("services", {}).get("main", {}).get("deploy"))
+        self._replaces_authored = self._owns_control or authored_deploy
         if self._enable_egress_control:
             services[self._EGRESS_CONTROL_SERVICE_NAME] = {}
         overrides = {name: {"labels": self._labels} for name in services}
-        if self._effective_gpus:
-            devices = [{"driver": "nvidia", "count": self._effective_gpus, "capabilities": ["gpu"]}]
+        if gpu_count:
+            devices = [gpu_device_reservation(_local_gpu_device_ids(gpu_count))]
             overrides["main"]["deploy"] = {"resources": {"reservations": {"devices": devices}}}
         self._build_images = {}
         self._build_specs = {}
@@ -318,8 +359,11 @@ class LocalDockerEnvironment(DockerEnvironment):
                 networks["control"] = {"external": True, "name": control}
                 overrides[owner]["networks"] = ["default", "control"]
         overlay = {"services": overrides, "networks": networks}
-        # A service cannot both name its own networks and share a sidecar namespace.
-        return merge(doc, overlay) if self._owns_control else overlay
+        # A service cannot both name its own networks and share a sidecar namespace,
+        # and Form B authored deploy count must be replaced rather than merged.
+        if self._replaces_authored:
+            return merge(_clean_authored_doc(doc or {}, self.environment_dir), overlay)
+        return overlay
 
     def _egress_controlled_service_names(self):
         names = super()._egress_controlled_service_names()
@@ -330,7 +374,7 @@ class LocalDockerEnvironment(DockerEnvironment):
     @property
     def _docker_compose_paths(self):
         paths = super()._docker_compose_paths
-        if self._owns_control:
+        if self._replaces_authored and self._environment_docker_compose_path in paths:
             paths.remove(self._environment_docker_compose_path)
         return [*paths, self._overlay] if self._overlay else paths
 

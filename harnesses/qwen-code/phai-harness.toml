@@ -1,0 +1,13 @@
+schema_version = 1
+version = "qwen-code-phai.1"
+agent = "qwen_code_agent:PlatformQwenCode"
+
+[runtime]
+kind = "uv"
+python = "3.12"
+lock = "uv.lock"
+
+[model]
+agent_protocol = "openai-chat"
+protocols = ["openai-chat"]
+connection = "openai"

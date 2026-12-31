@@ -35,7 +35,9 @@ class Model(Strict):
 
     base_url: str
     name: str
-    provider: Literal["openai-chat", "openai-responses", "anthropic-messages"] = "openai-chat"
+    provider: Literal["openai-chat", "openai-responses", "anthropic-messages", "google-gemini"] = (
+        "openai-chat"
+    )
     context_window: int | None = Field(default=None, gt=0, strict=True)
     max_output_tokens: int | None = Field(default=None, gt=0, strict=True)
     tool_search: bool | None = Field(default=None, strict=True)

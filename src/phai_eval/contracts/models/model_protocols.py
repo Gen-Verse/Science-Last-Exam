@@ -1,6 +1,7 @@
 """Small registry of native model wire protocols; no protocol conversion."""
 
 import json
+import re
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -40,7 +41,7 @@ class ModelProtocol:
     rejects_malformed_events: ClassVar[bool]
     unsupported_request_fields: ClassVar[frozenset[str]]
 
-    def url(self, base_url):
+    def url(self, base_url, model=None):
         if self.forbidden_suffix and base_url.rstrip("/").endswith(self.forbidden_suffix):
             raise ValueError(f"{self.name} base_url is the API root; drop {self.forbidden_suffix}")
         return base_url.rstrip("/") + self.request_path
@@ -489,10 +490,180 @@ class MessagesProtocol(ModelProtocol):
         return body
 
 
+class GeminiProtocol(ModelProtocol):
+    """Native Google Gemini Developer API (generateContent / streamGenerateContent)."""
+
+    output_token_fields = ("maxOutputTokens",)
+    probe_tool_choice = None
+    request_path = "/v1beta/models"
+    protected_fields = frozenset({"contents", "tools", "systemInstruction", "system_instruction"})
+    header_templates = (("x-goog-api-key", "{api_key}"),)
+    forbidden_suffix = "/v1beta"
+    extra_body_paths = (":generateContent", ":streamGenerateContent")
+    auth_without_key = False
+    usage_merge_mode = "replace"
+    stream_stop_event = None
+    required_usage_fields = frozenset()
+    rejects_malformed_events = False
+    unsupported_request_fields = frozenset({"n"})
+
+    response_selector = {
+        "path": ["candidates", 0, "content", "parts"],
+        "blocks": True,
+        "fields": ["text"],
+    }
+    usage_paths = {
+        ("usageMetadata", key): alias
+        for key, alias in {
+            "promptTokenCount": "prompt",
+            "candidatesTokenCount": "candidates",
+            "thoughtsTokenCount": "reasoning",
+            "cachedContentTokenCount": "cached",
+            "totalTokenCount": "total",
+        }.items()
+    }
+
+    def url(self, base_url, model=None):
+        root = super().url(base_url)
+        if model:
+            return f"{root}/{model}:generateContent"
+        return root
+
+    @staticmethod
+    def matches_path(path):
+        """Return (model_id, action) for a Gemini Developer API generation path, else None."""
+        prefix = "/v1beta/models/"
+        if not path.startswith(prefix):
+            return None
+        rest = path.removeprefix(prefix)
+        for action in (":streamGenerateContent", ":generateContent"):
+            if rest.endswith(action):
+                model_id = rest.removesuffix(action)
+                if (
+                    model_id
+                    and model_id not in {".", ".."}
+                    and re.fullmatch(r"[A-Za-z0-9._-]+", model_id)
+                ):
+                    return model_id, action
+        return None
+
+    @staticmethod
+    def normalize_usage(values):
+        result = {}
+        if "prompt" in values:
+            result["prompt"] = values["prompt"]
+        if "cached" in values:
+            result["cached"] = values["cached"]
+        if "reasoning" in values:
+            result["reasoning"] = values["reasoning"]
+        if "candidates" in values or "reasoning" in values:
+            # Count output once including thinking tokens; keep reasoning separately.
+            result["completion"] = values.get("candidates", 0) + values.get("reasoning", 0)
+        if "total" in values:
+            result["total"] = values["total"]
+        elif "prompt" in result and "completion" in result:
+            result["total"] = result["prompt"] + result["completion"]
+        return result
+
+    @staticmethod
+    def valid_completion(data):
+        candidates = data.get("candidates") if isinstance(data, dict) else None
+        return (
+            isinstance(candidates, list)
+            and bool(candidates)
+            and isinstance(candidates[0], dict)
+            and isinstance(candidates[0].get("content"), dict)
+            and isinstance(candidates[0]["content"].get("parts"), list)
+        )
+
+    @staticmethod
+    def text(data):
+        if not GeminiProtocol.valid_completion(data):
+            return ""
+        return "".join(
+            part["text"]
+            for part in data["candidates"][0]["content"]["parts"]
+            if isinstance(part, dict)
+            and isinstance(part.get("text"), str)
+            and not part.get("thought")
+        )
+
+    def validate_text(self, data):
+        if not self.valid_completion(data):
+            raise ValueError("missing text")
+        if any(
+            isinstance(part, dict)
+            and isinstance(part.get("text"), str)
+            and bool(part["text"].strip())
+            for part in data["candidates"][0]["content"]["parts"]
+        ):
+            return
+        raise ValueError("missing text")
+
+    @staticmethod
+    def validate_tool(data):
+        if not GeminiProtocol.valid_completion(data):
+            raise ValueError("model response has no valid phai_probe tool call")
+        calls = [
+            part["functionCall"]
+            for part in data["candidates"][0]["content"]["parts"]
+            if isinstance(part, dict) and isinstance(part.get("functionCall"), dict)
+        ]
+        if not calls:
+            raise ValueError("model answered without calling the probe tool")
+        if (
+            len(calls) != 1
+            or calls[0].get("name") != "phai_probe"
+            or not isinstance(calls[0].get("args", {}), dict)
+        ):
+            raise ValueError("model response has no valid phai_probe tool call")
+        json.dumps(calls[0].get("args", {}), allow_nan=False)
+
+    def probe_body(self, private, *, tool=False, text_max_tokens=512, tool_max_tokens=8192):
+        extra = private.get("extra_body", {})
+        default_limit = tool_max_tokens if tool else text_max_tokens
+        role_limit = private.get("max_output_tokens") or default_limit
+        if type(role_limit) is not int or role_limit <= 0:
+            raise ValueError("maxOutputTokens must be a positive integer")
+        limit = min(role_limit, default_limit)
+        gen_cfg = dict(extra.get("generationConfig", {}))
+        gen_cfg["maxOutputTokens"] = limit
+        body = {
+            **extra,
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": "Call phai_probe with an empty JSON object."
+                            if tool
+                            else "Reply OK."
+                        }
+                    ],
+                }
+            ],
+            "generationConfig": gen_cfg,
+        }
+        if tool:
+            body["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "phai_probe",
+                            "description": "Confirm tool-call support.",
+                            "parameters": {"type": "OBJECT", "properties": {}},
+                        }
+                    ]
+                }
+            ]
+        return body
+
+
 _PROTOCOLS = {
     "openai-chat": ChatProtocol("openai-chat"),
     "openai-responses": ResponsesProtocol("openai-responses"),
     "anthropic-messages": MessagesProtocol("anthropic-messages"),
+    "google-gemini": GeminiProtocol("google-gemini"),
 }
 
 
@@ -510,6 +681,10 @@ def get_agent_protocol(provider, agent_protocol=None):
     if agent_protocol is None:
         return upstream
     agent = get_protocol(agent_protocol)
+    if agent_protocol == "google-gemini":
+        if provider != "google-gemini":
+            raise ValueError(f"agent_protocol={agent_protocol} cannot use provider={provider}")
+        return agent
     if provider not in (agent_protocol, "openai-chat"):
         raise ValueError(f"agent_protocol={agent_protocol} cannot use provider={provider}")
     return agent

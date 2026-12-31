@@ -7,10 +7,17 @@ import json
 import os
 import stat
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 
 from phai_eval.contracts.base.file_signature import FileSignature
+
+try:
+    from hashlib import file_digest
+except ImportError:  # Python 3.10
+    file_digest = None
 
 # The explicitly selected root defines the payload. Models/checkpoints and
 # .pt/.pth/.safetensors files can be task data or verifier/oracle assets, not
@@ -57,8 +64,10 @@ def excluded(path: Path) -> bool:
 
 def sha256(path: Path) -> str:
     """Streaming SHA-256 of one file."""
-    h = hashlib.sha256()
     with path.open("rb") as stream:
+        if file_digest is not None:
+            return file_digest(stream, "sha256").hexdigest()
+        h = hashlib.sha256()
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
@@ -87,6 +96,109 @@ class TreeScan:
             raise ValueError("input changed during snapshot")
 
 
+def _entries(root, skipped, exclusions):
+    stack = [(root, Path())]
+    while stack:
+        parent, prefix = stack.pop()
+        children, names = [], []
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if not entry.is_dir():
+                    names.append(entry.name)
+                    continue
+                relative = prefix / entry.name
+                if excluded(relative):
+                    exclusions.append(relative.as_posix() + "/")
+                elif entry.is_symlink():
+                    raise ValueError(
+                        f"{root}: symlinked directory is not supported in a snapshot: "
+                        f"{relative} -> {os.readlink(entry.path)}; copy its target or remove it"
+                    )
+                elif relative.parts not in skipped:
+                    children.append((Path(entry.path), relative))
+        stack.extend(reversed(children))
+        for name in sorted(names):
+            relative = prefix / name
+            if excluded(relative):
+                exclusions.append(relative.as_posix())
+                continue
+            source = parent / name
+            info = source.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError(
+                    f"{root}: symlinked file is not supported in a snapshot: "
+                    f"{relative} -> {os.readlink(source)}; only regular files are supported"
+                )
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"only regular files are supported: {relative}")
+            yield source, relative.as_posix(), info
+
+
+@dataclass
+class _Hash:
+    path: Path
+    size: int
+    content: str = ""
+
+
+def _hash_pending(pending):
+    if not pending:
+        return
+    if len(pending) == 1:
+        pending[0].content = sha256(pending[0].path)
+        return
+    pending.sort(key=lambda job: -job.size)
+    workers = min(16, max(4, os.cpu_count() or 4))
+
+    # Give large files their own worker first. Batch the tail to avoid a Future per file.
+    def batch(items):
+        for item in items:
+            item.content = sha256(item.path)
+
+    first = min(workers, len(pending))
+    batches = [[item] for item in pending[:first]]
+    batches.extend(pending[i : i + 32] for i in range(first, len(pending), 32))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for _ in pool.map(batch, batches):
+            pass
+
+
+def _window(entries, hashes, hash_file, count, budget):
+    rows, pending, observed = [], [], {}
+    error = None
+    try:
+        for source, relative, info in islice(entries, min(count, 65536)):
+            signature = FileSignature.from_stat(info)
+            key = signature.values
+            cached = hashes.get(key)
+            prior = observed.get(key)
+            if prior is not None and prior[0].matches(signature):
+                job = prior[1]
+            elif prior is None and cached is not None and cached[0].matches(signature):
+                job = _Hash(source, info.st_size, cached[1])
+            else:
+                job = _Hash(source, info.st_size)
+                observed[key] = signature, job
+                if hash_file is sha256:
+                    pending.append(job)
+                else:
+                    # Custom callbacks may change the next entry before its lstat.
+                    job.content = hash_file(source)
+                budget -= info.st_size
+            rows.append((relative, info, job))
+            if budget < 0:
+                break
+    except (OSError, ValueError) as exc:
+        # A preceding record can already have exceeded a logical or distinct-byte limit.
+        error = exc
+    _hash_pending(pending)
+    for signature, job in observed.values():
+        hashes[signature.values] = signature, job.content
+    yield from rows
+    if error is not None:
+        raise error
+
+
 def scan_tree(
     path: str | Path,
     *,
@@ -111,58 +223,32 @@ def scan_tree(
     total = 0
     hashes = dict(known_hashes) if known_hashes else {}
     unique = set()
-    for parent, dirs, names in os.walk(root, followlinks=False):
-        parent = Path(parent)
-        for name in list(dirs):
-            relative = (parent / name).relative_to(root)
-            if excluded(relative):
-                exclusions.append(relative.as_posix() + "/")
-                dirs.remove(name)
-            elif (parent / name).is_symlink():
-                raise ValueError(
-                    f"{root}: symlinked directory is not supported in a snapshot: "
-                    f"{relative} -> {os.readlink(parent / name)}; copy its target or remove it"
-                )
-            elif skipped and relative.parts in skipped:
-                dirs.remove(name)
-        for name in sorted(names):
-            source = parent / name
-            relative = source.relative_to(root)
-            if excluded(relative):
-                exclusions.append(relative.as_posix())
-                continue
-            info = source.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                raise ValueError(
-                    f"{root}: symlinked file is not supported in a snapshot: "
-                    f"{relative} -> {os.readlink(source)}; only regular files are supported"
-                )
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError(f"only regular files are supported: {relative}")
-            signature = FileSignature.from_stat(info)
-            cached = hashes.get(signature.values)
-            if cached is not None and cached[0].matches(signature):
-                content = cached[1]
-            else:
-                content = hash_file(source)
-                hashes[signature.values] = (signature, content)
-            if content not in unique:
+    entries = _entries(root, skipped, exclusions)
+    logical = 0
+    while True:
+        start = len(files)
+        for relative, info, job in _window(
+            entries, hashes, hash_file, max_files - start + 1, max_bytes - total
+        ):
+            logical += info.st_size
+            if job.content not in unique:
                 total += info.st_size
-                unique.add(content)
+                unique.add(job.content)
             if total > max_bytes or len(files) >= max_files:
-                size = sum(entry["size"] for entry in files) + info.st_size
                 raise ValueError(
-                    f"{root}: snapshot has {len(files) + 1} files / {size / 1024**3:.2f} GiB; "
+                    f"{root}: snapshot has {len(files) + 1} files / {logical / 1024**3:.2f} GiB; "
                     f"limits are {max_files} files / {max_bytes / 1024**3:.2f} GiB unique bytes"
                 )
             files.append(
                 {
-                    "path": relative.as_posix(),
+                    "path": relative,
                     "size": info.st_size,
-                    "sha256": content,
+                    "sha256": job.content,
                     "mode": 0o755 if info.st_mode & 0o111 else 0o644,
                 }
             )
+        if len(files) == start:
+            break
     files.sort(key=lambda f: f["path"])
     return TreeScan(
         root, {"schema_version": 1, "files": files}, hashes, exclusions, total, hash_file

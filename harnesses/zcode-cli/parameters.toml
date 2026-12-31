@@ -1,0 +1,32 @@
+[parameters.version]
+type = "string"
+default = "0.18.4"
+enum = ["0.18.4"]
+description = "Pinned native ZCode CLI version (bundled in ZCode Desktop 4.2.1)."
+
+[parameters.reasoning_effort]
+type = "string"
+nullable = true
+default = "max"
+enum = ["low", "medium", "high", "max"]
+description = "Native ZCode reasoningLevel mapped to reasoning_effort."
+
+[parameters.context_window]
+type = "integer"
+default = 1048576
+minimum = 16384
+maximum = 2097152
+description = "Model context window in tokens written to the ZCode provider config."
+
+[parameters.max_output_tokens]
+type = "integer"
+default = 128000
+minimum = 1
+maximum = 1048576
+description = "Per-request max output tokens mapped to max_tokens in ZCode."
+
+[parameters.mode]
+type = "string"
+default = "yolo"
+enum = ["yolo", "build", "edit", "plan", "guarded"]
+description = "ZCode CLI execution permission mode inside the isolated container."

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import tempfile
 import tomllib
 import warnings
 from importlib.resources import files
@@ -115,6 +116,8 @@ class PlatformCodex(Codex):
                 codex,
                 direct_tools=self.upstream_api == "chat",
                 subagents=self.effective_parameters["subagents"],
+                model_slug=(self.model_name or "").removeprefix("openai/"),
+                model_context_window=self._base_config.get("model_context_window"),
             )
         native = f"/opt/phai-codex/{self._version}/vendor/x86_64-unknown-linux-musl"
         await self._sh(
@@ -149,10 +152,49 @@ class PlatformCodex(Codex):
     @property
     def _needs_catalog(self):
         return "model_catalog_json" not in self._base_config and (
-            self.upstream_api == "chat" or not self.effective_parameters["subagents"]
+            self.upstream_api == "chat"
+            or not self.effective_parameters["subagents"]
+            or type(self._base_config.get("model_context_window")) is int
         )
 
+    @staticmethod
+    async def _config_exec(environment, command, *, user=None):
+        result = await environment.exec(command=command, user=user)
+        if result.return_code:
+            raise RuntimeError(f"Codex configuration command failed: {command}")
+        return result.stdout or ""
+
+    async def _restrict_config(self, environment, path, *, directory=False):
+        identity = await self._config_exec(environment, "id -u && id -g")
+        ids = identity.splitlines()
+        if len(ids) != 2 or not all(value.isascii() and value.isdecimal() for value in ids):
+            raise RuntimeError("Cannot resolve the Codex container user")
+        owner = ":".join(ids)
+        quoted = shlex.quote(str(path))
+        test, mode = ("-d", "700") if directory else ("-f", "600")
+        inspect = f"[ ! -L {quoted} ] && [ {test} {quoted} ] && stat -c '%u:%g:%a' {quoted}"
+        metadata = (await self._config_exec(environment, inspect)).strip()
+        if not re.fullmatch(r"[0-9]+:[0-9]+:[0-7]{1,4}", metadata):
+            raise RuntimeError(f"Invalid metadata for Codex path {path}")
+        # A successful chmod alone cannot establish the expected group.
+        if metadata.rsplit(":", 1)[0] != owner:
+            await self._config_exec(environment, f"chown -h {owner} {quoted}", user="root")
+        await self._config_exec(environment, f"chmod {mode} {quoted}")
+        if (await self._config_exec(environment, inspect)).strip() != f"{owner}:{mode}":
+            raise RuntimeError(f"Cannot verify Codex ownership and permissions for {path}")
+
+    async def _upload_config_text(self, environment, *, content, remote_path, filename):
+        with tempfile.TemporaryDirectory(prefix="harbor-agent-config-") as directory:
+            source = Path(directory) / filename
+            fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(fd, 0o600)
+                stream.write(content.encode())
+            await environment.upload_file(source, remote_path)
+        await self._restrict_config(environment, remote_path)
+
     async def _upload_effective_config(self, environment, config, remote_path):
+        await self._restrict_config(environment, self._REMOTE_CODEX_HOME, directory=True)
         if self._needs_catalog:
             await self._upload_config_text(
                 environment,

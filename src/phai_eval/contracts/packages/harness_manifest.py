@@ -51,12 +51,14 @@ class ReasoningEvidence(Strict):
 class HarnessModel(Strict):
     """Wire protocols supported by a package and its native connection binding."""
 
-    protocols: list[Literal["openai-chat", "openai-responses", "anthropic-messages"]] = Field(
-        min_length=1
-    )
+    protocols: list[
+        Literal["openai-chat", "openai-responses", "anthropic-messages", "google-gemini"]
+    ] = Field(min_length=1)
     capabilities: Literal["claude", "codex", "tau2", "mini", "terminus"] | None = None
-    connection: Literal["openai", "anthropic"]
-    agent_protocol: Literal["openai-chat", "openai-responses", "anthropic-messages"] | None = None
+    connection: Literal["openai", "anthropic", "gemini"]
+    agent_protocol: (
+        Literal["openai-chat", "openai-responses", "anthropic-messages", "google-gemini"] | None
+    ) = None
     hooks: (
         Annotated[str, Field(pattern=r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*$")] | None
     ) = None
@@ -67,12 +69,23 @@ class HarnessModel(Strict):
             raise ValueError("model.hooks requires model.agent_protocol")
         if len(self.protocols) != len(set(self.protocols)):
             raise ValueError("model.protocols must be unique")
-        if self.connection == "openai" and "anthropic-messages" in self.protocols:
-            raise ValueError("openai model connection supports only openai-chat/openai-responses")
-        if self.agent_protocol is not None and (
-            (self.agent_protocol == "anthropic-messages") != (self.connection == "anthropic")
+        if self.connection == "openai" and (
+            {"anthropic-messages", "google-gemini"} & set(self.protocols)
         ):
-            raise ValueError("model.agent_protocol must match the model connection")
+            raise ValueError("openai model connection supports only openai-chat/openai-responses")
+        if self.connection == "gemini" and set(self.protocols) != {"google-gemini"}:
+            raise ValueError("gemini model connection supports only google-gemini")
+        if self.connection == "anthropic" and "google-gemini" in self.protocols:
+            raise ValueError(
+                "anthropic model connection supports only anthropic-messages/openai-chat"
+            )
+        if self.agent_protocol is not None:
+            expected = {
+                "anthropic-messages": "anthropic",
+                "google-gemini": "gemini",
+            }.get(self.agent_protocol, "openai")
+            if self.connection != expected:
+                raise ValueError("model.agent_protocol must match the model connection")
         return self
 
 

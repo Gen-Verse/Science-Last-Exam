@@ -15,6 +15,7 @@ from pathlib import Path
 
 from phai_eval.contracts.models.model_configs import models_from
 from phai_eval.contracts.models.model_routing import routing_env_key
+from phai_eval.contracts.packages.gpu_passthrough import task_gpu_count
 from phai_eval.contracts.packages.harbor_samples import samples, samples_per_task
 from phai_eval.contracts.packages.task_discovery import discover_tasks, safe_relative
 from phai_eval.metrics.metric_context import (
@@ -62,11 +63,52 @@ def _check_gpu(task_id, count, runtimes):
     )
 
 
+def _load_compose(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        import yaml
+    except ModuleNotFoundError:
+        return json.loads(path.read_text())
+    return yaml.safe_load(path.read_text()) or {}
+
+
+def _merge_toml_gpus(current: object, raw: object) -> object:
+    if raw is None:
+        return current
+    if type(current) is int and current >= 0 and type(raw) is int and raw >= 0:
+        return max(current, raw)
+    return raw if current is None or (type(current) is int and current >= 0) else current
+
+
+def _task_gpu_count(directory: Path) -> int:
+    env_gpus: object = None
+    verifier_gpus: object = None
+    extra_gpus: object = None
+    for name in ("task.toml", "phai.toml"):
+        path = directory / name
+        if not path.is_file():
+            continue
+        declaration = tomllib.loads(path.read_text())
+        env_gpus = _merge_toml_gpus(env_gpus, declaration.get("environment", {}).get("gpus"))
+        verifier_gpus = _merge_toml_gpus(
+            verifier_gpus,
+            declaration.get("verifier", {}).get("environment", {}).get("gpus"),
+        )
+        for section in (declaration, declaration.get("resources", {})):
+            extra_gpus = _merge_toml_gpus(extra_gpus, section.get("gpus"))
+    agent = task_gpu_count(env_gpus, _load_compose(directory / "environment/docker-compose.yaml"))
+    verifier = task_gpu_count(verifier_gpus, _load_compose(directory / "tests/docker-compose.yaml"))
+    extra = task_gpu_count(extra_gpus, None)
+    return max(agent, verifier, extra)
+
+
 def preflight(tasks):
     runtimes = json.loads(_require("info", "--format", "{{json .Runtimes}}")) or {}
     _require("compose", "version")
     images = {}
     for task_id, directory in tasks.items():
+        _check_gpu(task_id, _task_gpu_count(directory), runtimes)
         for name in ("task.toml", "phai.toml"):
             path = directory / name
             if not path.exists():
@@ -77,7 +119,6 @@ def preflight(tasks):
                 declaration.get("environment", {}),
                 declaration.get("resources", {}),
             ):
-                _check_gpu(task_id, section.get("gpus", 0), runtimes)
                 if image := section.get("docker_image"):
                     images[image] = task_id
     for image, task_id in images.items():

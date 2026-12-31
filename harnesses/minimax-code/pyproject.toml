@@ -1,0 +1,33 @@
+[project]
+name = "phai-minimax-code-harness"
+dynamic = ["version"]
+description = "Pinned MiniMax Code native Messages runtime for Harbor"
+requires-python = ">=3.12,<3.13"
+dependencies = ["harbor==0.23.0", "litellm[mcp]==1.108.12"]
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "phai-harness.toml" }]
+package = true
+no-build-package = ["litellm"]
+
+[dependency-groups]
+dev = ["pytest==8.4.2"]
+
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["phai_minimax_runtime"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"phai-harness.toml" = "phai_minimax_runtime/phai-harness.toml"
+"minimax_code_agent.py" = "minimax_code_agent.py"
+"parameters.toml" = "phai_minimax_runtime/parameters.toml"
+
+[tool.hatch.build.targets.sdist]
+include = ["phai-harness.toml", "phai_minimax_runtime", "minimax_code_agent.py", "parameters.toml", "pyproject.toml"]
+
+[tool.hatch.version]
+path = "phai-harness.toml"
+pattern = '(?m)^version = ".*-phai\.(?P<version>\d+)"$'

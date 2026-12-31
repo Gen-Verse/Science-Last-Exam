@@ -8,7 +8,9 @@ from copy import deepcopy
 from phai_codex_runtime.host_env import host_bootstrap_env
 
 
-def bundled_model_catalog(binary, *, direct_tools, subagents):
+def bundled_model_catalog(
+    binary, *, direct_tools, subagents, model_slug=None, model_context_window=None
+):
     with tempfile.TemporaryDirectory() as home:
         result = subprocess.run(
             [str(binary), "debug", "models", "--bundled"],
@@ -20,6 +22,12 @@ def bundled_model_catalog(binary, *, direct_tools, subagents):
         )
     catalog = json.loads(result.stdout)
     for model in catalog["models"]:
+        if type(model_context_window) is int and model_slug and model.get("slug") == model_slug:
+            maximum = model.get("max_context_window") or 0
+            percent = model.get("effective_context_window_percent", 100)
+            if model_context_window > min(maximum, maximum * percent // 100):
+                model["max_context_window"] = max(maximum, model_context_window)
+                model["effective_context_window_percent"] = 100
         # A model's v2 selection otherwise enables spawn_agent even with multi_agent off.
         if not subagents:
             model["multi_agent_version"] = None

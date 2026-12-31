@@ -180,10 +180,30 @@ def _responses_token(event):
     return False
 
 
+def _gemini_token(event):
+    candidates = event.get("candidates")
+    if not isinstance(candidates, list):
+        return False
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        content = candidate.get("content")
+        if not isinstance(content, dict):
+            continue
+        parts = content.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if isinstance(part, dict) and (part.get("text") or part.get("functionCall")):
+                return True
+    return False
+
+
 _TOKEN_TESTS = {
     "openai-chat": _chat_token,
     "anthropic-messages": _messages_token,
     "openai-responses": _responses_token,
+    "google-gemini": _gemini_token,
 }
 
 

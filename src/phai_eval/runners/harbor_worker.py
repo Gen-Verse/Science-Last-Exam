@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import tomllib
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from importlib import import_module
 from pathlib import Path, PurePosixPath
@@ -50,6 +50,7 @@ from phai_eval.sdk.redaction import PROXY_ENV_KEYS
 from phai_eval.sdk.rewards import scalar
 
 _DOCKER_MODULE = "phai_eval.runners.docker_local"
+_DOCKER_UPLOAD_MODULE = "phai_eval.runners.docker_upload"
 
 
 def _agent_name(harness, package):
@@ -240,6 +241,8 @@ def _agent_config(harness, name, model, relay, token, binding=None):
         kwargs["api_base"] = relay.base_url
     elif binding and binding.connection == "anthropic":
         agent["env"] = {"ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_BASE_URL": relay.api_root}
+    elif binding and binding.connection == "gemini":
+        agent["env"] = {"GEMINI_API_KEY": token, "GOOGLE_GEMINI_BASE_URL": relay.api_root}
     elif binding or builtin_family(name) == "mini":
         if not binding:
             agent["kwargs"], _, _ = resolve_capabilities(harness, {"agent": model}, kwargs=kwargs)
@@ -339,7 +342,11 @@ def _rotate_step_tokens(trial, agent, relay):
                 return await original(*args, **kwargs)
         env = trial.agent._extra_env
         key = next(
-            (k for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY") if k in env),
+            (
+                k
+                for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "GEMINI_API_KEY")
+                if k in env
+            ),
             "OPENAI_API_KEY",
         )
         env[key] = token
@@ -418,6 +425,31 @@ def _verifier_hook(trial, original, relay, judge_relay, judge, diagnostics):
     return verify
 
 
+def _separate_verifier_hook(trial, verifier_uploads_tests):
+    original = trial._separate_verifier_env
+
+    @asynccontextmanager
+    async def separate_verifier_env(env_config, *, key, plan, step_cfg=None):
+        upload_tests = verifier_uploads_tests(trial.task, step_cfg)
+        agent_image = getattr(
+            getattr(trial.agent_environment, "task_env_config", None), "docker_image", None
+        ) or getattr(trial.agent_environment, "_main_image_name", None)
+        if upload_tests and not env_config.docker_image and agent_image:
+            env_config = env_config.model_copy(update={"docker_image": agent_image})
+        previous = trial.config.environment.kwargs.get("verifier_upload_tests")
+        trial.config.environment.kwargs["verifier_upload_tests"] = upload_tests
+        try:
+            async with original(env_config, key=key, plan=plan, step_cfg=step_cfg) as env:
+                yield env
+        finally:
+            if previous is None:
+                trial.config.environment.kwargs.pop("verifier_upload_tests", None)
+            else:
+                trial.config.environment.kwargs["verifier_upload_tests"] = previous
+
+    trial._separate_verifier_env = separate_verifier_env
+
+
 async def _create_trial(options, spec=None, *, controller=False):
     from harbor.models.trial.config import TrialConfig
     from harbor.trial.trial import Trial
@@ -430,6 +462,8 @@ async def _create_trial(options, spec=None, *, controller=False):
             options[key] = kwargs.pop(key)
     spec = spec if spec is not None else {}
     options = harbor_overrides.trial_options(spec, options)
+
+    verifier_uploads_tests = import_module(_DOCKER_UPLOAD_MODULE).verifier_uploads_tests
 
     class LocalTrial(Trial):
         @staticmethod
@@ -452,6 +486,7 @@ async def _create_trial(options, spec=None, *, controller=False):
         options["agent"].pop("name")
         options["agent"]["import_path"] = adapters[name]
     trial = await LocalTrial.create(TrialConfig.model_validate(options))
+    _separate_verifier_hook(trial, verifier_uploads_tests)
     effective = harbor_overrides.record_trial(spec, trial.config, trial)
     harbor_overrides.check_consumed(
         effective, trial.config.agent.kwargs, constructor=type(trial.agent)
@@ -498,6 +533,8 @@ def _agent_model(name, model, kwargs, binding=None):
         return {**model, "provider": provider, "supports_system_message": supports_system}
     if name == "claude-code" or (binding and binding.connection == "anthropic"):
         return {"provider": "anthropic-messages", **model}
+    if binding and binding.connection == "gemini":
+        return {"provider": "google-gemini", **model}
     return model
 
 
