@@ -1,0 +1,32 @@
+[parameters.version]
+type = "string"
+default = "0.3.0-rc.5"
+enum = ["0.3.0-rc.5"]
+description = "Pinned native DeepSeek Harness (@deepseek-ai/dsh) CLI version."
+
+[parameters.reasoning_effort]
+type = "string"
+nullable = true
+default = "max"
+enum = ["low", "medium", "high", "max"]
+description = "Native DSH reasoning effort written to agent-default-model config."
+
+[parameters.context_window]
+type = "integer"
+default = 1048576
+minimum = 16384
+maximum = 2097152
+description = "Model context window in tokens written to the DSH provider config."
+
+[parameters.max_output_tokens]
+type = "integer"
+default = 393216
+minimum = 1
+maximum = 1048576
+description = "Per-request max output tokens written to the DSH provider config."
+
+[parameters.permission_mode]
+type = "string"
+default = "danger-full-access"
+enum = ["danger-full-access", "workspace-write", "read-only"]
+description = "DSH headless permission mode inside the isolated container."

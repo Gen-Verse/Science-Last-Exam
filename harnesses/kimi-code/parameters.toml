@@ -1,0 +1,47 @@
+[parameters.version]
+type = "string"
+default = "2.11.0"
+enum = ["2.11.0"]
+description = "Pinned native Kimi Code CLI version."
+
+[parameters.reasoning_effort]
+type = "string"
+nullable = true
+default = "max"
+enum = ["low", "medium", "high", "xhigh", "max"]
+description = "Native Kimi Code thinking effort."
+
+[parameters.context_window]
+type = "integer"
+nullable = true
+default = 1048576
+minimum = 16384
+maximum = 2097152
+description = "Context window in tokens passed via KIMI_MODEL_MAX_CONTEXT_SIZE."
+
+[parameters.max_output_tokens]
+type = "integer"
+nullable = true
+minimum = 1
+maximum = 2097152
+description = "Explicit per-request output ceiling; omission retains the native CLI default."
+
+[parameters.provider_type]
+type = "string"
+default = "auto"
+enum = ["auto", "anthropic", "kimi"]
+description = "Kimi Code provider type: auto selects kimi for built-in Kimi models and anthropic for other models."
+
+[parameters.temperature]
+type = "number"
+nullable = true
+minimum = 0
+maximum = 2
+description = "Optional sampling temperature; omission retains native default."
+
+[parameters.top_p]
+type = "number"
+nullable = true
+minimum = 0
+maximum = 1
+description = "Optional nucleus sampling top_p; omission retains native default."

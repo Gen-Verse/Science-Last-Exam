@@ -1,0 +1,53 @@
+[parameters.version]
+type = "string"
+default = "0.35.1"
+enum = ["0.35.1", "0.31.1"]
+description = "Pinned native Qwen Code CLI (@qwen-code/qwen-code) version."
+
+[parameters.reasoning_effort]
+type = "string"
+nullable = true
+default = "xhigh"
+enum = ["none", "low", "medium", "high", "xhigh", "max"]
+description = "Native Qwen Code thinking effort; none disables thinking, null retains native default."
+
+[parameters.context_window]
+type = "integer"
+nullable = true
+default = 1000000
+minimum = 16384
+maximum = 2097152
+description = "Context window in tokens passed via generationConfig.contextWindowSize."
+
+[parameters.max_output_tokens]
+type = "integer"
+nullable = true
+default = 262144
+minimum = 1
+maximum = 1048576
+description = "Per-request output token ceiling (max_tokens and extra_body.max_completion_tokens)."
+
+[parameters.approval_mode]
+type = "string"
+default = "yolo"
+enum = ["yolo", "auto-edit", "default", "plan"]
+description = "Qwen Code headless tool approval mode."
+
+[parameters.safe_mode]
+type = "boolean"
+default = true
+description = "Run Qwen Code with --safe-mode to disable hooks, extensions, skills, and MCP servers."
+
+[parameters.temperature]
+type = "number"
+nullable = true
+minimum = 0
+maximum = 2
+description = "Optional sampling temperature; omission retains native default."
+
+[parameters.top_p]
+type = "number"
+nullable = true
+minimum = 0
+maximum = 1
+description = "Optional nucleus sampling top_p; omission retains native default."

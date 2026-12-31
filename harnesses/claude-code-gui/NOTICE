@@ -1,0 +1,3 @@
+GUI budgets, the MCP environment installer, the secret-free socket relay, the shared episode lifecycle and the pinned ScienceBench GUI MCP 1.0.3 derivative come from phai-gui-common 0.1.0.post2 (harnesses/gui-common; its NOTICE, UPSTREAM.json and vendor/SOURCES.txt retain provenance). This package does not depend on Codex GUI or the Codex CLI runtime.
+
+Claude archive installation and Messages transport are reused from phai-claude-code-harness 0.1.0.post12.

@@ -1,0 +1,13 @@
+schema_version = 1
+version = "minimax-code-phai.1"
+agent = "minimax_code_agent:PlatformMiniMaxCode"
+
+[runtime]
+kind = "uv"
+python = "3.12"
+lock = "uv.lock"
+
+[model]
+agent_protocol = "anthropic-messages"
+protocols = ["anthropic-messages", "openai-chat"]
+connection = "anthropic"

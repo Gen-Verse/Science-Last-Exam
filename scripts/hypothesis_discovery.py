@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare, check and run Hypothesis Discovery research runs with the DiscoveryRSI harness.
 
-Usually called by `python -m sle_run prepare|check|run <experiment.yaml>`; the subcommands can also be used directly:
+Use `python scripts/hypothesis_discovery.py` with one of the following subcommands.
 
   setup  install the pinned DiscoveryRSI harness into env/.venv-discoveryrsi
   fetch  download the data a task list needs (public GEO/ArrayExpress studies; PhysioNet projects with credentials)
@@ -107,7 +107,7 @@ def setup():
         checkout.parent.mkdir(parents=True, exist_ok=True)
         print('+ git clone ' + pin['repository'], flush=True)
         if subprocess.run(['git', 'clone', '--quiet', pin['repository'], str(checkout)]).returncode:
-            raise SystemExit('Cloning DiscoveryRSI failed; check network access to GitHub and run prepare again.')
+            raise SystemExit('Cloning DiscoveryRSI failed; check network access to GitHub and run setup again.')
     if checkout_commit(pin) != pin['commit']:
         if subprocess.run(['git', '-C', str(checkout), 'cat-file', '-e', pin['commit'] + '^{commit}'],
                           capture_output=True).returncode:
@@ -274,7 +274,7 @@ def fetch_physionet(directory, config):
         if not name:
             continue
         if not (directory / name).is_file() or sha256(directory / name) != digest:
-            raise OSError(f'{name} is missing or does not match SHA256SUMS.txt; run prepare again to resume')
+            raise OSError(f'{name} is missing or does not match SHA256SUMS.txt; run fetch again to resume')
         checked += 1
     missing = physionet_missing(directory, config)
     if missing:
@@ -356,7 +356,7 @@ def check_adapter(adapter, profile, settings):
         key = settings.get('api_key_env') or 'DISCOVERY_RSI_API_KEY'
         report(bool(settings.get('model') and settings.get('base_url')), 'OpenAI-compatible endpoint',
                f"{settings.get('model') or 'no model'} at {settings.get('base_url') or 'no base_url'}",
-               'set hypothesis_discovery.model and hypothesis_discovery.base_url in the experiment YAML')
+               'pass --model and --base-url')
         report(bool(os.environ.get(key)), 'API key', key + (' is set' if os.environ.get(key) else ' is not set'),
                f'set {key} in secret/.env')
         return
@@ -387,22 +387,22 @@ def check(tasks, data_root, adapter, profile_path=None, settings=None):
     pin = load_pin()
     commit = checkout_commit(pin)
     report(commit == pin['commit'], 'DiscoveryRSI checkout', (commit or 'missing')[:12] + f' (pinned {pin["commit"][:12]})',
-           'run: python -m sle_run prepare <experiment.yaml>')
+           'python scripts/hypothesis_discovery.py setup')
     version = installed_version(pin)
     help_ok = bool(pin['cli'].is_file() and (r := run_quiet(pin['cli'], 'campaign', '--help')) and r.returncode == 0)
     report(version == pin['package_version'] and help_ok, 'DiscoveryRSI harness',
-           f'{pin["package"]} {version or "not installed"} in {pin["venv"]}', 'run: python -m sle_run prepare <experiment.yaml>')
+           f'{pin["package"]} {version or "not installed"} in {pin["venv"]}', 'python scripts/hypothesis_discovery.py setup')
     for row in hd_rows(tasks):
         config = task_config(row); directory = data_path(data_root, config); kind = config['data']['kind']
         if kind == 'public':
             ok, detail = receipts_ok(directory, config)
-            fix = 'run: python -m sle_run prepare <experiment.yaml> (downloads the public studies)'
+            fix = f'python scripts/hypothesis_discovery.py fetch --tasks {tasks}'
         elif kind == 'physionet':
             missing = physionet_missing(directory, config)
             ok = not missing and (directory / '.sle-verified.json').is_file()
             detail = 'downloaded and verified' if ok else ('missing ' + ', '.join(missing) if missing else 'not verified against SHA256SUMS.txt')
             fix = (f'set PHYSIONET_USERNAME and PHYSIONET_PASSWORD in secret/.env (account with access to '
-                   f'{config["data"]["source"]}), then run prepare; see {row["path"]}/environment/README.md')
+                   f'{config["data"]["source"]}), then run fetch; see {row["path"]}/environment/README.md')
         else:
             ok = provided_ok(directory); detail = 'present' if ok else 'not found'
             fix = (f'{config["data"]["access"]} Then place or link the files at {directory}; '
@@ -410,7 +410,7 @@ def check(tasks, data_root, adapter, profile_path=None, settings=None):
         report(ok, f'{row["id"]} data', f'{directory} ({detail})', fix)
     profile = load_agent(profile_path) if profile_path and adapter in ('claude-code', 'codex') else None
     if adapter in ('claude-code', 'codex') and profile is None:
-        report(False, 'Agent profile', 'missing', 'set agent: in the experiment YAML')
+        report(False, 'Agent profile', 'missing', 'pass --profile with an agent profile path')
     else:
         check_adapter(adapter, profile, settings)
     print('\nHypothesis Discovery ready.' if not failures else f'\n{failures} Hypothesis Discovery check(s) failed.')
@@ -467,7 +467,7 @@ def run(tasks, data_root, adapter, output, iterations, profile_path=None, settin
             'model': model, 'reasoning_effort': (profile or {}).get('model_parameters') or settings.get('reasoning_effort'),
             'iterations': iterations, 'tasks': {'hypothesis_discovery': len(rows)}, 'task_ids': [r['id'] for r in rows],
             'metric': 'inspire_rate'}
-    record_run = Run(output, plan)
+    record_run = Run(Path(output).expanduser().resolve(), plan)
     env = {**os.environ, **adapter_env(adapter, profile, settings), 'PYTHONUNBUFFERED': '1'}
     codes = []
     for row in rows:

@@ -21,4 +21,4 @@ class FixtureAgent(BaseAgent):
         (self.logs_dir/'fixture.log').write_text((result.stdout or '')+(result.stderr or ''))
         if result.return_code or not result.stdout:
             raise RuntimeError('Fixture artifact transfer or command output failed.')
-        context.metadata={'development_fixture':True,'model_dispatched':False,'source':str(Path(self.options.fixture_dir).resolve()),'purpose':'Science's Last Exam migration artifact-transfer and independent replay check'}
+        context.metadata={'development_fixture':True,'model_dispatched':False,'source':str(Path(self.options.fixture_dir).resolve()),'purpose':"Science's Last Exam migration artifact-transfer and independent replay check"}

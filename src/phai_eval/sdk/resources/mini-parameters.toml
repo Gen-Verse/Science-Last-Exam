@@ -1,0 +1,50 @@
+[parameters.version]
+type = "string"
+default = "2.4.6"
+description = "mini-swe-agent version installed by the pinned agent."
+
+[parameters.cost_limit]
+type = "string"
+default = "0"
+description = "Agent cost limit; zero keeps the existing unlimited budget."
+
+[parameters.reasoning_effort]
+type = "string"
+nullable = true
+description = "Model reasoning effort; unset preserves upstream behavior."
+
+[parameters.max_tokens]
+type = "integer"
+nullable = true
+minimum = 1
+description = "Maximum completion tokens; unset preserves upstream behavior."
+
+[parameters.config_file]
+type = "string"
+nullable = true
+description = "Agent YAML config path; unset selects the packaged upstream configuration."
+
+[parameters.config]
+type = "object"
+nullable = true
+description = "Inline agent configuration; mutually exclusive with config_file."
+
+[parameters.prompt_template_path]
+type = "string"
+nullable = true
+description = "Custom prompt template path; unset preserves upstream behavior."
+
+[parameters.litellm_model_registry_file]
+type = "string"
+nullable = true
+description = "LiteLLM model registry JSON path; unset preserves upstream behavior."
+
+[parameters.litellm_model_registry]
+type = "object"
+nullable = true
+description = "Inline LiteLLM model registry; unset preserves upstream behavior."
+
+[parameters.session_id_headers]
+type = "array"
+nullable = true
+description = "HTTP headers receiving the session ID; unset preserves upstream behavior."
