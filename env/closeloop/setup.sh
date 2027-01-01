@@ -10,6 +10,6 @@ else
 fi
 npm ci --prefix env/closeloop/codex --no-audit --no-fund
 if [[ "${1:-}" == "--bridge" ]]; then
-    env/.venv-closeloop/bin/python -B harness/closeloop/install_controller_compat.py
+    env/.venv-closeloop/bin/python -B env/closeloop/runtime/install_controller_compat.py
 fi
 env/.venv-closeloop/bin/python -B env/closeloop/manage.py setup-docker

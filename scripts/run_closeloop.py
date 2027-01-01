@@ -16,7 +16,7 @@ from secret_env import load_secret_env
 ROOT = Path(__file__).resolve().parents[1]
 TASK = ROOT / 'tasks/end-to-end-science/thrombosis-adhesion-platelet'
 FREEZE = ROOT / 'tasks/end-to-end-science/freeze.json'
-CONTROLLER = ROOT / 'harness/closeloop'
+CONTROLLER = ROOT / 'env/closeloop/runtime'
 PROFILES = ROOT / 'env/closeloop/profiles'
 CODEX = ROOT / 'env/closeloop/codex/node_modules/.bin/codex'
 

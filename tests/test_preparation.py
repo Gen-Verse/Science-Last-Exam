@@ -86,6 +86,30 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(download.call_args.kwargs['allow_patterns'], [name])
             self.assertEqual((checkout / name).read_bytes(), source.read_bytes())
 
+    def test_fetch_maps_archived_gui_manifest_paths_into_env_gui_runtime(self):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        self.addCleanup(lambda: sys.path.remove(str(ROOT / 'scripts')))
+        fetcher = module('fetch_gui_mapping_test', 'scripts/fetch_task_data.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); checkout = root / 'checkout'; snapshot = root / 'snapshot'
+            release = checkout / 'releases/v1'; release.mkdir(parents=True)
+            (release / 'release.json').write_text(json.dumps({'datasets': {'data': 'test/data', 'reference': 'test/reference'}}))
+            hf_path = 'harness/components/scientific_software_operation/task/astronomy/task020/env/env.json'
+            expected_local = 'env/gui/runtime/task/astronomy/task020/env/env.json'
+            source = snapshot / hf_path; source.parent.mkdir(parents=True); source.write_bytes(b'{"ok": true}\n')
+            member = {'dataset': 'reference', 'path': hf_path, 'size': source.stat().st_size,
+                      'sha256': hashlib.sha256(source.read_bytes()).hexdigest()}
+            with patch.object(fetcher, 'ROOT', checkout), patch.object(fetcher, 'RELEASE', release), \
+                 patch.object(fetcher, 'select_tasks', return_value=[]), \
+                 patch.object(fetcher, 'members_for_tasks', return_value=[member]), \
+                 patch('huggingface_hub.snapshot_download', return_value=str(snapshot)) as download, \
+                 patch.object(sys, 'argv', ['fetch_task_data.py', '--tasks', 'selected.txt']), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                fetcher.main()
+            self.assertEqual(download.call_args.kwargs['allow_patterns'], [hf_path])
+            self.assertFalse((checkout / hf_path).exists())
+            self.assertEqual((checkout / expected_local).read_bytes(), source.read_bytes())
+
 
 if __name__ == '__main__':
     unittest.main()

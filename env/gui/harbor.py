@@ -6,7 +6,7 @@ import subprocess
 
 ENV=Path(__file__).resolve().parent
 REPO=ENV.parents[1]
-ROOT=REPO/'harness/components/scientific_software_operation'
+ROOT=REPO/'env/gui/runtime'
 
 
 def command(action,task=None,model=None,kvm=False):
