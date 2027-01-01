@@ -18,8 +18,12 @@ def checksums(path):
     return {line.split()[1].lstrip('*').split('/')[-1]: line.split()[0] for line in path.read_text().splitlines() if line.strip()}
 
 
+def verified(target, expected):
+    return target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == expected
+
+
 def fetch(url, target, expected):
-    if target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() == expected:
+    if verified(target, expected):
         return 'present'
     partial = target.with_suffix(target.suffix + '.part')
     with urllib.request.urlopen(url, timeout=120) as response, partial.open('wb') as out:
@@ -52,7 +56,11 @@ def main():
     wheels = ENVIRONMENT / 'wheels'
     wheels.mkdir(exist_ok=True)
     for filename, expected in sorted(checksums(ENVIRONMENT / 'wheels.sha256').items()):
-        report[filename] = fetch(wheel_url(filename), wheels / filename, expected)
+        target = wheels / filename
+        if verified(target, expected):
+            report[filename] = 'present'
+        else:
+            report[filename] = fetch(wheel_url(filename), target, expected)
     print(json.dumps(report, indent=2))
 
 
