@@ -15,7 +15,7 @@ import shutil
 import time
 
 from secret_env import load_secret_env
-from task_selection import select_tasks, members_for_tasks
+from task_selection import select_tasks, members_for_tasks, local_path
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / 'releases/v1'
@@ -46,7 +46,7 @@ def main():
         if args.only and args.only != kind:
             continue
         wanted = [m for m in members if m['dataset'] == kind]
-        missing = [m for m in wanted if not intact(ROOT / m['path'], m)]
+        missing = [m for m in wanted if not intact(ROOT / local_path(m['path']), m)]
         repo = release['datasets'][kind]
         revision = args.revision or (release['revisions'][kind] if 'revisions' in release else 'main')
         if not missing:
@@ -70,7 +70,7 @@ def main():
                 time.sleep(5 * attempt)
         written = {}
         for member in missing:
-            source, target = snapshot / member['path'], ROOT / member['path']
+            source, target = snapshot / member['path'], ROOT / local_path(member['path'])
             if not intact(source, member):
                 raise SystemExit(f'{member["path"]} in {repo} does not match the manifest; use the matching revision.')
             target.parent.mkdir(parents=True, exist_ok=True)
