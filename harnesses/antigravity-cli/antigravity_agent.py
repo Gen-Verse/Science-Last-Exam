@@ -6,7 +6,7 @@ import os
 import re
 import shlex
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import phai_antigravity_runtime
 from harbor.agents.capabilities import AgentCapabilities
@@ -21,6 +21,7 @@ from phai_antigravity_runtime.parameters import consume_parameters
 from phai_antigravity_runtime.stream import build_antigravity_trajectory, failed_stream_summary
 
 from phai_eval.sdk.atif import write_atif_trajectory
+from phai_eval.sdk.harness_runtime import install_runtime
 from phai_relay.shared.harness_version import package_version
 
 
@@ -45,17 +46,6 @@ class PlatformAntigravity(BaseInstalledAgent):
     def configure_setup_downloads(self, download_env, route_lock):
         self.setup_download_env = dict(download_env)
 
-    async def _try_exec(self, runner, environment, command):
-        """Return (result, '') on exit 0, or (None, detail) on non-zero exit."""
-        try:
-            result = await runner(environment, command=command)
-        except NonZeroAgentExitCodeError as err:
-            return None, str(err)
-        if result.return_code != 0:
-            detail = (result.stderr or result.stdout or f"exit {result.return_code}").strip()
-            return None, detail
-        return result, ""
-
     async def install(self, environment):
         cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "phai/antigravity"
         binary = await asyncio.to_thread(
@@ -65,55 +55,21 @@ class PlatformAntigravity(BaseInstalledAgent):
             download_env=self.setup_download_env,
         )
         root, executable, expected = native_installation(self._version)
-        use_fallback = False
-        prepared, _ = await self._try_exec(
-            self.exec_as_root, environment, "mkdir -p " + shlex.quote(root)
+        binary_name = PurePosixPath(executable).name
+        stage = await install_runtime(
+            binary,
+            scratch_dir=cache,
+            primary_root=root,
+            fallback_root=fallback_installation(self._version)[0],
+            exec_as_root=lambda command: self.exec_as_root(environment, command=command),
+            exec_as_agent=lambda command: self.exec_as_agent(environment, command=command),
+            upload_file=environment.upload_file,
+            version_argv=lambda stage: [f"{stage}/{binary_name}", "--version"],
+            expected_version=expected,
+            binary_name=binary_name,
+            exit_errors=(NonZeroAgentExitCodeError,),
         )
-        if prepared is None:
-            # Read-only rootfs containers cannot write /opt; create an agent-owned
-            # executable directory under /tmp so DockerUploadEnvironment and chmod
-            # work even under cap_drop: [ALL] + non-root user.
-            fallback_root, fallback_executable, _ = fallback_installation(self._version)
-            prepared, _ = await self._try_exec(
-                self.exec_as_agent,
-                environment,
-                "mkdir -p -m 755 " + shlex.quote(fallback_root),
-            )
-            if prepared is None:
-                raise RuntimeError("Cannot create Antigravity installation directory")
-            root, executable = fallback_root, fallback_executable
-            use_fallback = True
-
-        await environment.upload_file(binary, executable)
-        quoted = shlex.quote(executable)
-        if use_fallback:
-            chmod_cmd = "chmod 555 " + quoted
-            chmod_result, chmod_detail = await self._try_exec(
-                self.exec_as_agent, environment, chmod_cmd
-            )
-            if chmod_result is None:
-                chmod_result, chmod_detail = await self._try_exec(
-                    self.exec_as_root, environment, chmod_cmd
-                )
-            if chmod_result is None:
-                raise RuntimeError(
-                    f"Cannot mark Antigravity binary executable: {chmod_detail[:200]}"
-                )
-            result, version_detail = await self._try_exec(
-                self.exec_as_agent, environment, quoted + " --version"
-            )
-        else:
-            result, version_detail = await self._try_exec(
-                self.exec_as_root,
-                environment,
-                "chmod 555 " + quoted + " && " + quoted + " --version",
-            )
-        stdout = (result.stdout or "").strip() if result is not None else version_detail
-        if result is None or not re.search(
-            r"(?<![0-9.])" + re.escape(expected) + r"(?![0-9.])", stdout
-        ):
-            raise RuntimeError(f"Uploaded Antigravity binary version mismatch: {stdout[:200]}")
-        self._executable = executable
+        self._executable = f"{stage}/{binary_name}"
 
     async def run(self, instruction, environment, context):
         self._instruction = instruction

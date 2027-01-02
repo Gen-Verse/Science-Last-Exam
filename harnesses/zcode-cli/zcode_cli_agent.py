@@ -28,6 +28,7 @@ from phai_zcode_runtime.parameters import consume_parameters
 from phai_zcode_runtime.stream import build_zcode_trajectory, failed_stream_summary
 
 from phai_eval.sdk.atif import write_atif_trajectory
+from phai_eval.sdk.harness_runtime import install_runtime
 from phai_relay.shared.harness_version import package_version
 
 
@@ -71,87 +72,24 @@ class PlatformZCodeCli(BaseInstalledAgent):
             version=self._version,
             download_env=self.setup_download_env,
         )
-        root, node_bin, zcode_bin, builtin_path = native_installation(self._version)
-        use_fallback = False
-        prepared, _ = await self._try_exec(
-            self.exec_as_root, environment, "mkdir -p " + shlex.quote(root)
-        )
-        if prepared is None:
-            # Read-only rootfs containers cannot write /opt; install into an agent-owned
-            # executable tree under /tmp so cap_drop: [ALL] + non-root containers succeed.
-            fallback_root, fallback_node, fallback_zcode, fallback_builtin = fallback_installation(
-                self._version
-            )
-            prepared, _ = await self._try_exec(
-                self.exec_as_agent,
-                environment,
-                "mkdir -p -m 755 " + shlex.quote(fallback_root),
-            )
-            if prepared is None:
-                raise RuntimeError("Cannot create ZCode installation directory")
-            root, node_bin, zcode_bin, builtin_path = (
-                fallback_root,
-                fallback_node,
-                fallback_zcode,
-                fallback_builtin,
-            )
-            use_fallback = True
+        root, *paths = native_installation(self._version)
 
-        remote_tar = (
-            f"{root}/.phai-bundle.tar.gz"
-            if use_fallback
-            else f"/tmp/phai-zcode-{self._version}.tar.gz"
-        )
-        await environment.upload_file(bundle, remote_tar)
-        q_root = shlex.quote(root)
-        q_tar = shlex.quote(remote_tar)
-        q_node = shlex.quote(node_bin)
-        q_zcode = shlex.quote(zcode_bin)
-        extract_cmd = (
-            f"sh -ec {shlex.quote(f'tar xzf {q_tar} --no-same-owner -C {q_root} && rm -f {q_tar}')}"
-        )
+        def staged_paths(stage):
+            return tuple(stage + path.removeprefix(root) for path in paths)
 
-        if use_fallback:
-            extracted, extract_detail = await self._try_exec(
-                self.exec_as_agent, environment, extract_cmd
-            )
-            if extracted is None:
-                with suppress(Exception):
-                    await self._try_exec(self.exec_as_agent, environment, "rm -f " + q_tar)
-                raise RuntimeError(f"Cannot extract ZCode bundle: {extract_detail[:200]}")
-            chmod_cmd = "chmod -R a+rX " + q_root
-            chmod_res, chmod_detail = await self._try_exec(
-                self.exec_as_agent, environment, chmod_cmd
-            )
-            if chmod_res is None:
-                chmod_res, chmod_detail = await self._try_exec(
-                    self.exec_as_root, environment, chmod_cmd
-                )
-            if chmod_res is None:
-                raise RuntimeError(f"Cannot mark ZCode bundle executable: {chmod_detail[:200]}")
-            result, version_detail = await self._try_exec(
-                self.exec_as_agent, environment, f"{q_node} {q_zcode} --version"
-            )
-        else:
-            install_script = (
-                f"tar xzf {q_tar} --no-same-owner -C {q_root}"
-                f" && rm -f {q_tar}"
-                f" && chmod -R a+rX {q_root}"
-                f" && {q_node} {q_zcode} --version"
-            )
-            result, version_detail = await self._try_exec(
-                self.exec_as_root, environment, "sh -ec " + shlex.quote(install_script)
-            )
-            if result is None:
-                with suppress(Exception):
-                    await self._try_exec(self.exec_as_root, environment, "rm -f " + q_tar)
-
-        stdout = (result.stdout or "").strip() if result is not None else version_detail
-        if result is None or not re.search(
-            r"(?<![0-9.])" + re.escape(self._version) + r"(?![0-9.])", stdout
-        ):
-            raise RuntimeError(f"Uploaded ZCode CLI version mismatch: {stdout[:200]}")
-        self._installation = (root, node_bin, zcode_bin, builtin_path)
+        stage = await install_runtime(
+            bundle,
+            scratch_dir=cache,
+            primary_root=root,
+            fallback_root=fallback_installation(self._version)[0],
+            exec_as_root=lambda command: self.exec_as_root(environment, command=command),
+            exec_as_agent=lambda command: self.exec_as_agent(environment, command=command),
+            upload_file=environment.upload_file,
+            version_argv=lambda stage: [*staged_paths(stage)[:2], "--version"],
+            expected_version=self._version,
+            exit_errors=(NonZeroAgentExitCodeError,),
+        )
+        self._installation = (stage, *staged_paths(stage))
 
     async def _ensure_agent_readable_secret(self, environment, remote_path):
         """Ensure an uploaded 0600 secret file is readable by the non-root agent UID.

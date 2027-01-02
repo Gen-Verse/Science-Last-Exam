@@ -21,8 +21,8 @@ name = "gemini-4-neon"
 auth_env = "GEMINI_API_KEY"
 ```
 
-- `provider = "google-gemini"`: set `base_url` to the service root **without** `/v1beta` (requests are sent to `<root>/v1beta/models/<model>:streamGenerateContent?alt=sse`). `ModelRelay` authenticates upstream calls with `x-goog-api-key` and forwards native `thinkingConfig` and tool payloads.
-- All model names (unless already prefixed with `gemini-api://`) are routed uniformly via `--model gemini-api://models/<name>` without tying execution to a hardcoded built-in model list.
+- `provider = "google-gemini"`: set `base_url` to the service root **without** `/v1beta` (requests are sent to `<root>/v1beta/models/<model>:streamGenerateContent?alt=sse`). `ModelRelay` authenticates upstream calls with `x-goog-api-key`, accepts slash-separated model IDs (such as gateway `vendor/model` aliases while rejecting path traversal segments), and forwards native `thinkingConfig` and tool payloads.
+- All model names (unless already prefixed with `gemini-api://`) are routed uniformly via `--model gemini-api://models/<name>` without tying execution to a hardcoded built-in model list. `context_window` and `max_output_tokens` can also be configured under `[model]` via the unified `token-limits` capability (explicit `[harness.kwargs]` overrides take precedence).
 - Real API keys stay inside the host `ModelRelay`; the task container receives only a temporary trial-scoped `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`, revoked before verifier execution begins.
 
 ## Provisioning and Isolated Execution

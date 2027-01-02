@@ -8,6 +8,7 @@ import tomllib
 from pathlib import Path
 
 from phai_eval.contracts.base.benchmark_types import benchmark_type
+from phai_eval.contracts.base.file_signature import cached_file, copy_declaration, declaration_path
 from phai_eval.contracts.base.layout import input_dir
 from phai_eval.contracts.packages.native_parameters import benchmark_parameters
 from phai_eval.sdk.mini_swe_pins import MINI_PARAMETER_FILE
@@ -37,7 +38,12 @@ _TYPES = {
 
 def read_parameters(path):
     """Load and check a schema containing types, defaults and descriptions."""
-    data = tomllib.loads(Path(path).read_text())
+    return copy_declaration(_parameters(Path(path)))
+
+
+@cached_file
+def _parameters(path):
+    data = tomllib.loads(path.read_text())
     if set(data) != {"parameters"} or not isinstance(data["parameters"], dict):
         raise ValueError(f"{path}: expected a parameters table")
     for name, declaration in data["parameters"].items():
@@ -102,7 +108,7 @@ def _validate(name, value, declaration):
 
 def harbor_parameter_names():
     """Legacy timeout aliases shared by generation and artifact replay."""
-    return tuple(read_parameters(BUILTIN_PARAMETER_FILES["harbor"]))
+    return tuple(_parameters(BUILTIN_PARAMETER_FILES["harbor"]))
 
 
 def harness_package(harness, *, package=None, root=None):
@@ -112,7 +118,7 @@ def harness_package(harness, *, package=None, root=None):
     unknown-key diagnostics until control/execution can resolve the digest.
     """
     if package is not None:
-        return Path(package)
+        return package if isinstance(package, Path) else Path(package)
     if harness.get("path"):
         return Path(harness["path"])
     if root is not None and harness.get("digest"):
@@ -131,22 +137,33 @@ def builtin_family(agent):
 
 def parameter_schema(harness, *, package=None):
     """Return defaults/docs and whether an agent declaration is available offline."""
+    schema, strict = _parameter_schema(harness, package)
+    return copy_declaration(schema), strict
+
+
+@cached_file
+def _raw_manifest(path):
+    # Parameter-only callers also accept partial, unvalidated declarations.
+    return tomllib.loads(path.read_text())
+
+
+def _parameter_schema(harness, package):
     operation = benchmark_type(harness)
-    schema = {} if operation.package else read_parameters(BUILTIN_PARAMETER_FILES["harbor"])
+    schema = {} if operation.package else _parameters(BUILTIN_PARAMETER_FILES["harbor"]).copy()
     root = harness_package(harness, package=package)
-    path = Path(root) / "parameters.toml" if root else None
+    path = declaration_path(root, "parameters.toml") if root else None
     strict = bool(path and path.is_file())
     if strict and not operation.package:
-        manifest = Path(root) / "phai-harness.toml"
+        manifest = declaration_path(root, "phai-harness.toml")
         if manifest.is_file():
-            declared = tomllib.loads(manifest.read_text()).get("agent")
+            declared = _raw_manifest(manifest).get("agent")
             # A package can expose a distinct verifier/oracle agent; its constructor
             # options are not the default generation agent's declared parameters.
             if declared and harness.get("agent", declared) != declared:
                 strict = False
     if strict:
-        custom = read_parameters(path)
-        overlap = set(schema) & set(custom)
+        custom = _parameters(path)
+        overlap = schema.keys() & custom.keys()
         if overlap:
             raise ValueError(f"package redeclares Harbor parameters: {sorted(overlap)}")
         schema.update(custom)
@@ -154,22 +171,19 @@ def parameter_schema(harness, *, package=None):
         family = builtin_family(harness.get("agent", "terminus-2"))
         # A remote package may replace the default agent once resolved.
         if family and not (harness.get("address") or harness.get("digest")):
-            schema.update(read_parameters(BUILTIN_PARAMETER_FILES[family]))
+            schema.update(_parameters(BUILTIN_PARAMETER_FILES[family]))
             strict = True
     return schema, strict
 
 
 def resolve_harness_parameters(harness, *, package=None):
     """Resolve documented defaults under open, unvalidated user overrides."""
-    schema, _ = parameter_schema(harness, package=package)
+    schema, _ = _parameter_schema(harness, package)
     values = harness.get("kwargs", {})
     if not isinstance(values, dict):
         raise ValueError("harness.kwargs must be a table")
-    result = {
-        name: copy.deepcopy(declaration.get("default"))
-        for name, declaration in schema.items()
-        if "default" in declaration or declaration.get("nullable")
-    }
+    # Every validated declaration has a default or allows None.
+    result = {name: copy_declaration(spec.get("default")) for name, spec in schema.items()}
     for name, value in values.items():
         result[name] = copy.deepcopy(value)
     return result
@@ -177,14 +191,16 @@ def resolve_harness_parameters(harness, *, package=None):
 
 def parameter_warnings(harness, *, package=None, require_model_limits=False):
     """Return advisory diagnostics without printing or importing user code."""
-    schema, strict = parameter_schema(harness, package=package)
+    schema, strict = _parameter_schema(harness, package)
     messages = []
     declaration = harness
     root = harness_package(harness, package=package)
-    manifest = Path(root) / "phai-harness.toml" if root else None
+    manifest = declaration_path(root, "phai-harness.toml") if root else None
     if manifest and manifest.is_file():
-        declaration = {**tomllib.loads(manifest.read_text()), **harness}
+        declaration = {**_raw_manifest(manifest), **harness}
     legacy = benchmark_parameters(declaration)
+    native = benchmark_type(harness).package
+    harbor_names = () if native else harbor_parameter_names()
     for name, value in harness.get("kwargs", {}).items():
         if name not in schema and (
             strict or root is not None or not (harness.get("address") or harness.get("digest"))
@@ -195,9 +211,9 @@ def parameter_warnings(harness, *, package=None, require_model_limits=False):
                 _validate(name, value, schema[name])
             except ValueError as error:
                 messages.append(f"{error}; passed through to the harness")
-        if benchmark_type(harness).package and name in legacy:
+        if native and name in legacy:
             messages.append(f"harness.kwargs.{name} is deprecated; use benchmark.overrides.{name}")
-        if not benchmark_type(harness).package and name in harbor_parameter_names():
+        if name in harbor_names:
             component = "agent" if name.startswith("override_") else "trial"
             messages.append(
                 f"harness.kwargs.{name} is deprecated; use harness.harbor.{component}.{name}"
@@ -273,7 +289,7 @@ def parameter_validation_deferred(harness, *, recipe=None, package=None):
         harness, package=package
     ) is None:
         return ["harness.kwargs package schema requires resolved Harness input"]
-    if not parameter_schema(harness, package=package)[1]:
+    if not _parameter_schema(harness, package)[1]:
         return ["harness.kwargs unknown-key checking unavailable: Harness has no parameter schema"]
     return []
 

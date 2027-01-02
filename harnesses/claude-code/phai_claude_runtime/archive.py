@@ -1,17 +1,17 @@
 """Pinned native archives, verified and cached on the trusted worker."""
 
-import fcntl
 import hashlib
 import json
 import platform
 import shutil
+import stat
 import subprocess
 import tarfile
-import tempfile
 from pathlib import Path
 
 from phai_claude_runtime.host_env import host_bootstrap_env, require_host_binary
 from phai_claude_runtime.parameters import parameter_definitions
+from phai_eval.sdk.harness_runtime import heal_file_mode, locked_cache_entry
 
 CLAUDE_VERSION = parameter_definitions()["version"]["default"]
 _ORIGIN = "https://registry.npmjs.org"
@@ -168,49 +168,43 @@ def ensure_claude(
     libc = libc or worker_libc()
     spec = archives[libc]
     cache = Path(cache_dir).expanduser().resolve()
-    cache.mkdir(parents=True, exist_ok=True)
-    target = cache / f"claude-{version}-{libc}"
-    with (cache / f"claude-{version}-{libc}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+
+    def is_valid(entry):
+        binary = entry / "claude"
+        receipt = entry / "complete.json"
         try:
-            marker = json.loads((target / "complete.json").read_text())
-            binary = target / "claude"
-            if (
-                not target.is_symlink()
-                and not binary.is_symlink()
-                and binary.is_file()
-                and binary.stat().st_mode & 0o111
-                and marker["archive_sha512"] == spec["sha512"]
-                and marker["binary_sha256"] == _digest(binary, "sha256")
-            ):
-                return binary
+            if not all(stat.S_ISREG(path.lstat().st_mode) for path in (binary, receipt)):
+                return False
+            marker = json.loads(receipt.read_text())
+            if marker["archive_sha512"] != spec["sha512"]:
+                return False
+            if marker["binary_sha256"] != _digest(binary, "sha256"):
+                return False
         except (OSError, ValueError, KeyError, TypeError):
-            pass
-        with tempfile.TemporaryDirectory(prefix=".claude-install-", dir=cache) as temporary:
-            stage = Path(temporary)
-            bundle_path = Path(archive_path) if archive_path is not None else stage / "archive.tgz"
-            if archive_path is None:
-                _download(spec, bundle_path, host_bootstrap_env(download_env))
-            elif _digest(bundle_path, "sha512") != spec["sha512"]:
+            return False
+        heal_file_mode(binary, 0o755)
+        return True
+
+    def build(ready):
+        if archive_path is None:
+            bundle_path = ready.parent / "archive.tgz"
+            _download(spec, bundle_path, host_bootstrap_env(download_env))
+        else:
+            bundle_path = Path(archive_path)
+            if _digest(bundle_path, "sha512") != spec["sha512"]:
                 raise ValueError("Claude archive SHA512 does not match pinned archive")
-            ready = stage / "ready"
-            ready.mkdir()
-            binary = ready / "claude"
-            with tarfile.open(bundle_path, "r:gz") as bundle:
-                members = [m for m in bundle.getmembers() if m.name == "package/claude"]
-                if len(members) != 1 or not members[0].isfile():
-                    raise ValueError("Claude archive must contain one regular package/claude")
-                with bundle.extractfile(members[0]) as source, binary.open("wb") as output:
-                    shutil.copyfileobj(source, output)
-            binary.chmod(0o755)
-            (ready / "complete.json").write_text(
-                json.dumps(
-                    {"archive_sha512": spec["sha512"], "binary_sha256": _digest(binary, "sha256")}
-                )
+        binary = ready / "claude"
+        with tarfile.open(bundle_path, "r:gz") as bundle:
+            members = [m for m in bundle.getmembers() if m.name == "package/claude"]
+            if len(members) != 1 or not members[0].isfile():
+                raise ValueError("Claude archive must contain one regular package/claude")
+            with bundle.extractfile(members[0]) as source, binary.open("wb") as output:
+                shutil.copyfileobj(source, output)
+        (ready / "complete.json").write_text(
+            json.dumps(
+                {"archive_sha512": spec["sha512"], "binary_sha256": _digest(binary, "sha256")}
             )
-            if target.is_symlink():
-                target.unlink()
-            elif target.exists():
-                shutil.rmtree(target)
-            ready.rename(target)
-        return target / "claude"
+        )
+
+    entry = locked_cache_entry(cache, f"claude-{version}-{libc}", is_valid=is_valid, build=build)
+    return entry / "claude"

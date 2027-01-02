@@ -5,7 +5,7 @@ import json
 import os
 import re
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import phai_claude_runtime
 from harbor.agents.installed.base import NonZeroAgentExitCodeError
@@ -19,6 +19,7 @@ from phai_claude_runtime.environment import launch
 from phai_claude_runtime.parameters import consume_parameters
 from phai_claude_runtime.stream import failed_stream_summary, terminal_result, token_usage
 
+from phai_eval.sdk.harness_runtime import install_runtime
 from phai_relay.shared.harness_version import package_version
 
 
@@ -28,6 +29,7 @@ class PlatformClaudeCode(ClaudeCode):
         kwargs["version"] = self.effective_parameters["version"]
         super().__init__(*args, **kwargs)
         self.setup_download_env = None
+        self._executable = None
 
     def version(self):
         return package_version(phai_claude_runtime.__file__)
@@ -51,20 +53,22 @@ class PlatformClaudeCode(ClaudeCode):
             download_env=self.setup_download_env,
         )
         root, executable, expected = native_installation(self._version)
-        prepared = await self.exec_as_root(environment, command="mkdir -p " + shlex.quote(root))
-        if prepared.return_code:
-            raise RuntimeError("Cannot create Claude installation directory")
-        await environment.upload_file(binary, executable)
-        result = await self.exec_as_root(
-            environment,
-            command="chmod 755 "
-            + shlex.quote(executable)
-            + " && "
-            + shlex.quote(executable)
-            + " --version",
+        anchor, _, *relative_root = PurePosixPath(root).parts
+        binary_name = PurePosixPath(executable).name
+        stage = await install_runtime(
+            binary,
+            scratch_dir=cache,
+            primary_root=root,
+            fallback_root=str(PurePosixPath(anchor, "tmp", *relative_root)),
+            exec_as_root=lambda command: self.exec_as_root(environment, command=command),
+            exec_as_agent=lambda command: self.exec_as_agent(environment, command=command),
+            upload_file=environment.upload_file,
+            version_argv=lambda stage: [f"{stage}/{binary_name}", "--version"],
+            expected_version=expected,
+            binary_name=binary_name,
+            exit_errors=(NonZeroAgentExitCodeError,),
         )
-        if result.return_code or (result.stdout or "").strip() != expected:
-            raise RuntimeError("Uploaded Claude binary version does not match pinned version")
+        self._executable = f"{stage}/{binary_name}"
 
     async def run(self, instruction, environment, context):
         base_url = self._extra_env.get("ANTHROPIC_BASE_URL")
@@ -79,7 +83,14 @@ class PlatformClaudeCode(ClaudeCode):
             task_path = (path_result.stdout or "").strip()
             if path_result.return_code or not task_path:
                 raise RuntimeError("Unable to read task-container PATH")
-            argv, env = launch(token, base_url, self.model_name, remote, self.effective_parameters)
+            argv, env = launch(
+                token,
+                base_url,
+                self.model_name,
+                remote,
+                self.effective_parameters,
+                executable=self._executable,
+            )
             env["PATH"] = task_path
             observed.update(
                 {

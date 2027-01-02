@@ -1,5 +1,5 @@
 schema_version = 1
-version = "mimo-code-phai.1"
+version = "mimo-code-phai.2"
 agent = "mimo_code_agent:PlatformMiMoCode"
 
 [runtime]

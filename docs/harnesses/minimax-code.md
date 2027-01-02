@@ -27,7 +27,7 @@ auth_env = "MINIMAX_API_KEY"
 
 ## Provisioning and Isolated Execution
 
-- **Offline bundle upload**: The host worker downloads and verifies the pinned Node.js and `@minimax-ai/code` archives, verifies native `better-sqlite3` bindings, and uploads a self-contained bundle into `/opt/phai-minimax/<version>/`. Task containers require neither Node/npm nor outbound internet access.
+- **Slim offline bundle upload**: The host worker downloads and verifies the pinned Node.js and `@minimax-ai/code` archives, verifies native `better-sqlite3` bindings, prunes non-Linux platform binaries so the unpacked runtime fits comfortably inside 512 MiB `/tmp` `tmpfs` mounts, and uploads a self-contained world-readable bundle via `phai_eval.sdk.harness_runtime` into `/opt/phai-minimax/<version>/` (falling back automatically to `/tmp/phai-minimax/<version>/` on read-only root filesystems). Task containers require neither Node/npm nor outbound internet access. `context_window` and `max_output_tokens` can also be set under `[model]` via `token-limits`.
 
 ## Parameters
 

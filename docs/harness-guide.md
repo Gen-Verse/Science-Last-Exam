@@ -98,11 +98,11 @@ See [Harness Support and Package Inventory](harnesses/README.md) for the full li
 | Built-in `mini` | `agent = "mini"` (parameters under `[harness.kwargs]`) | Runs pinned `mini-swe-agent` (`2.4.6`) against the per-trial `ModelRelay`. |
 | Packaged `BaseAgent` | `path = "harnesses/claude-code"` (directory with `phai-harness.toml`) | Runs inside the package's cached `uv.lock` environment on the host and interacts with the container or GUI controller. |
 
-All model traffic flows through the per-trial `ModelRelay`, which merges `[model] extra_body`, translates protocols when configured, captures redacted model exchanges, and isolates real API keys from containers.
+All model traffic flows through the per-trial `ModelRelay`, which merges `[model] extra_body`, translates protocols when configured, captures redacted model exchanges, and isolates real API keys from containers. When a task's `main` container uses `network_mode: none` or exclusively `internal: true` Compose networks (including via `service:<sibling>`), local execution automatically binds `ModelRelay` to a host-private Unix-domain socket (`src/phai_eval/runners/uds_relay.py`, `src/phai_eval/runners/compose_network.py`) mounted read-only into `main` behind an in-container loopback bridge so zero TCP routes are opened.
 
 ### Custom Harbor Agent Packages
 
-A custom Harbor agent package declares its entry point, locked `uv.lock` (`harbor==0.23.0`), and optional `[model]` protocol capabilities in `phai-harness.toml`:
+A custom Harbor agent package declares its entry point, locked `uv.lock` (`harbor==0.23.0`), and optional `[model]` protocol capabilities in `phai-harness.toml` (manifest and `parameters.toml` validations are cached by file signature in `src/phai_eval/contracts/base/file_signature.py` across concurrent runs):
 
 ```toml
 schema_version = 1
@@ -118,6 +118,8 @@ capabilities = "codex"
 protocols = ["openai-chat", "openai-responses"]
 connection = "openai"
 ```
+
+When a Harbor package declares `model.agent_protocol` and integer `context_window` / `max_output_tokens` entries in `parameters.toml` without an explicit `model.capabilities`, `phai_eval` automatically assigns the `token-limits` capability so `[model]` token limits propagate without warnings. Packages that stage pinned binaries or offline tarballs into containers can reuse `phai_eval.sdk.harness_runtime` (shared across all nine bundled CLI harnesses) for locked host caching, world-readable archive permissions, automatic `/tmp` fallback on read-only root filesystems, and version-verified installation.
 
 Implement Harbor's `BaseAgent`, read `base_url` and `api_key` from `self.model_connection`, and set `trust_env=False` on HTTP clients so host proxy variables do not divert local relay requests.
 

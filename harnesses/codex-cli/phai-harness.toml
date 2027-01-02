@@ -1,5 +1,5 @@
 schema_version = 1
-version = "codex-cli-phai.27"
+version = "codex-cli-phai.28"
 agent = "codex_agent:PlatformCodex"
 
 [model]

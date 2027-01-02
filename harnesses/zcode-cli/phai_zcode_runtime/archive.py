@@ -1,15 +1,18 @@
 """Pinned Node + slim ZCode CLI bundles extracted from ZCode Desktop .deb on the worker."""
 
-import fcntl
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import tarfile
-import tempfile
 from pathlib import Path
 
+from phai_eval.sdk.harness_runtime import (
+    heal_file_mode,
+    locked_cache_entry,
+    write_world_readable_tar_gz,
+)
 from phai_zcode_runtime.host_env import host_bootstrap_env, require_host_binary
 from phai_zcode_runtime.parameters import parameter_definitions
 
@@ -88,49 +91,49 @@ def _download_file(urls, target, expected_digest, algorithm, env):
 
 
 def _ensure_node_tree(cache, env):
-    target = cache / f"node-dist-v{_NODE_VERSION}"
-    node_bin = target / "bin/node"
-    with (cache / f"node-dist-v{_NODE_VERSION}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    def valid(target):
+        binary = target / "bin/node"
+        if binary.parent.is_symlink():
+            return False
+        metadata = target / "complete.json"
+        if metadata.is_symlink():
+            return False
         try:
-            marker = json.loads((target / "complete.json").read_text())
-            if (
-                node_bin.is_file()
+            marker = json.loads(metadata.read_text())
+            if not (
+                binary.is_file()
+                and not binary.is_symlink()
                 and marker["archive_sha256"] == _NODE_SHA256
-                and marker["binary_sha256"] == _digest(node_bin, "sha256")
+                and marker["binary_sha256"] == _digest(binary, "sha256")
             ):
-                return target
+                return False
         except (OSError, ValueError, KeyError, TypeError):
-            pass
-        with tempfile.TemporaryDirectory(prefix=".node-dist-", dir=cache) as temporary:
-            stage = Path(temporary)
-            override = env.get("PHAI_NODE_ARCHIVE") or os.environ.get("PHAI_NODE_ARCHIVE")
-            archive = Path(override) if override else stage / "node.tar.xz"
-            if not override:
-                _download_file([_NODE_URL], archive, _NODE_SHA256, "sha256", env)
-            elif _digest(archive, "sha256") != _NODE_SHA256:
-                raise ValueError("Node archive SHA256 mismatch")
-            ready = stage / "ready"
-            ready.mkdir()
-            subprocess.run(
-                ["tar", "xJf", str(archive), "--strip-components=1", "-C", str(ready)],
-                check=True,
-                capture_output=True,
+            return False
+        heal_file_mode(binary, 0o755)
+        return True
+
+    def build(ready):
+        override = env.get("PHAI_NODE_ARCHIVE") or os.environ.get("PHAI_NODE_ARCHIVE")
+        archive = Path(override) if override else ready.parent / "node.tar.xz"
+        if not override:
+            _download_file([_NODE_URL], archive, _NODE_SHA256, "sha256", env)
+        elif _digest(archive, "sha256") != _NODE_SHA256:
+            raise ValueError("Node archive SHA256 mismatch")
+        subprocess.run(
+            ["tar", "xJf", str(archive), "--strip-components=1", "-C", str(ready)],
+            check=True,
+            capture_output=True,
+        )
+        (ready / "complete.json").write_text(
+            json.dumps(
+                {
+                    "archive_sha256": _NODE_SHA256,
+                    "binary_sha256": _digest(ready / "bin/node", "sha256"),
+                }
             )
-            (ready / "complete.json").write_text(
-                json.dumps(
-                    {
-                        "archive_sha256": _NODE_SHA256,
-                        "binary_sha256": _digest(ready / "bin/node", "sha256"),
-                    }
-                )
-            )
-            if target.is_symlink():
-                target.unlink()
-            elif target.exists():
-                shutil.rmtree(target)
-            ready.rename(target)
-        return target
+        )
+
+    return locked_cache_entry(cache, f"node-dist-v{_NODE_VERSION}", is_valid=valid, build=build)
 
 
 def extract_slim_zcode_from_deb(deb_path, dest_dir, *, version=ZCODE_VERSION, env=None):
@@ -221,66 +224,54 @@ def ensure_zcode_bundle(cache_dir, *, version=ZCODE_VERSION, bundle_path=None, d
     """Return a verified slim tarball containing node + zcode.cjs + zcode-builtin.json."""
     spec = archive_spec(version)
     cache = Path(cache_dir).expanduser().resolve()
-    cache.mkdir(parents=True, exist_ok=True)
-    target = cache / f"zcode-{version}"
-    bundle_tgz = target / "zcode-bundle.tar.gz"
-    with (cache / f"zcode-{version}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    env = host_bootstrap_env(download_env)
+    override = bundle_path or env.get("PHAI_ZCODE_BUNDLE") or os.environ.get("PHAI_ZCODE_BUNDLE")
+    if override:
+        supplied = Path(override)
+        if not supplied.is_file():
+            raise ValueError(f"ZCode bundle not found: {supplied}")
+        return supplied
+    filename = "zcode-bundle.tar.gz"
+    expected = {
+        "bundle_format": _BUNDLE_FORMAT_VERSION,
+        "deb_sha256": spec["deb_sha256"],
+        "entry_sha256": spec["entry_sha256"],
+        "builtin_sha256": spec["builtin_sha256"],
+        "node_version": _NODE_VERSION,
+    }
+
+    def valid(target):
+        bundle = target / filename
+        metadata = target / "complete.json"
+        if metadata.is_symlink():
+            return False
         try:
-            marker = json.loads((target / "complete.json").read_text())
-            if (
-                bundle_tgz.is_file()
-                and not bundle_tgz.is_symlink()
-                and marker.get("bundle_format") == _BUNDLE_FORMAT_VERSION
-                and marker["deb_sha256"] == spec["deb_sha256"]
-                and marker["entry_sha256"] == spec["entry_sha256"]
-                and marker["builtin_sha256"] == spec["builtin_sha256"]
-                and marker["node_version"] == _NODE_VERSION
-                and marker["bundle_sha256"] == _digest(bundle_tgz, "sha256")
+            marker = json.loads(metadata.read_text())
+            if not (
+                bundle.is_file()
+                and not bundle.is_symlink()
+                and isinstance(marker, dict)
+                and expected.items() <= marker.items()
+                and marker["bundle_sha256"] == _digest(bundle, "sha256")
             ):
-                return bundle_tgz
+                return False
         except (OSError, ValueError, KeyError, TypeError):
-            pass
-        env = host_bootstrap_env(download_env)
-        override = (
-            bundle_path or env.get("PHAI_ZCODE_BUNDLE") or os.environ.get("PHAI_ZCODE_BUNDLE")
-        )
-        if override:
-            supplied = Path(override)
-            if not supplied.is_file():
-                raise ValueError(f"ZCode bundle not found: {supplied}")
-            return supplied
+            return False
+        heal_file_mode(bundle)
+        return True
+
+    def build(ready):
         node_dist = _ensure_node_tree(cache, env)
-        with tempfile.TemporaryDirectory(prefix=".zcode-install-", dir=cache) as temporary:
-            stage = Path(temporary)
-            deb_file = _locate_or_download_deb(cache, stage, spec, version, env)
-            bundle_root = stage / "bundle"
-            bundle_root.mkdir()
-            shutil.copy2(node_dist / "bin/node", bundle_root / "node")
-            (bundle_root / "node").chmod(0o755)
-            extract_slim_zcode_from_deb(deb_file, bundle_root, version=version, env=env)
-            bundle_root.chmod(0o755)
-            ready = stage / "ready"
-            ready.mkdir()
-            out_tgz = ready / "zcode-bundle.tar.gz"
-            with tarfile.open(out_tgz, "w:gz") as out:
-                out.add(bundle_root, arcname=".")
-            out_tgz.chmod(0o644)
-            (ready / "complete.json").write_text(
-                json.dumps(
-                    {
-                        "bundle_format": _BUNDLE_FORMAT_VERSION,
-                        "deb_sha256": spec["deb_sha256"],
-                        "entry_sha256": spec["entry_sha256"],
-                        "builtin_sha256": spec["builtin_sha256"],
-                        "node_version": _NODE_VERSION,
-                        "bundle_sha256": _digest(out_tgz, "sha256"),
-                    }
-                )
-            )
-            if target.is_symlink():
-                target.unlink()
-            elif target.exists():
-                shutil.rmtree(target)
-            ready.rename(target)
-        return bundle_tgz
+        stage = ready.parent
+        deb_file = _locate_or_download_deb(cache, stage, spec, version, env)
+        bundle_root = stage / "bundle"
+        bundle_root.mkdir()
+        shutil.copy2(node_dist / "bin/node", bundle_root / "node")
+        heal_file_mode(bundle_root / "node", 0o755)
+        extract_slim_zcode_from_deb(deb_file, bundle_root, version=version, env=env)
+        bundle = ready / filename
+        write_world_readable_tar_gz(bundle_root, bundle)
+        marker = {**expected, "bundle_sha256": _digest(bundle, "sha256")}
+        (ready / "complete.json").write_text(json.dumps(marker))
+
+    return locked_cache_entry(cache, f"zcode-{version}", is_valid=valid, build=build) / filename

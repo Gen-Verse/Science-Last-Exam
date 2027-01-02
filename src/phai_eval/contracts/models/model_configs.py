@@ -10,7 +10,7 @@ from pydantic import Field, field_validator, model_validator
 from phai_eval.contracts.base.benchmark_types import benchmark_type
 from phai_eval.contracts.base.layout import MODEL_ROLE as ROLE
 from phai_eval.contracts.base.strict import Strict
-from phai_eval.contracts.models.model_protocols import get_protocol
+from phai_eval.contracts.models.model_protocols import GeminiProtocol, get_protocol
 
 _DEFER_EXTRA_BODY = ContextVar("defer_extra_body_check", default=False)
 
@@ -49,6 +49,8 @@ class Model(Strict):
         """Validate the endpoint root and fields owned by the selected protocol."""
         protocol = get_protocol(self.provider)
         protocol.url(self.base_url)
+        if isinstance(protocol, GeminiProtocol) and not protocol.valid_model_id(self.name):
+            raise ValueError("invalid Gemini model ID")
         if _DEFER_EXTRA_BODY.get():
             return self
         self.check_extra_body()

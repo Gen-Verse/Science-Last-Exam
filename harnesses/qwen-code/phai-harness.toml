@@ -1,5 +1,5 @@
 schema_version = 1
-version = "qwen-code-phai.1"
+version = "qwen-code-phai.2"
 agent = "qwen_code_agent:PlatformQwenCode"
 
 [runtime]

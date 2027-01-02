@@ -11,9 +11,9 @@ from phai_eval.contracts.packages.evaluation_parameters import (
     builtin_family,
     resolve_harness_parameters,
 )
-from phai_eval.contracts.packages.harness_manifest import read_harness_manifest
+from phai_eval.contracts.packages.harness_manifest import TOKEN_LIMITS, read_harness_manifest
 
-_CAPABILITIES = ("context_window", "max_output_tokens", "tool_search")
+_CAPABILITIES = (*TOKEN_LIMITS, "tool_search")
 _OUTPUT_LIMITS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 _CODEX_PROTOCOLS = {"openai-chat": "chat", "openai-responses": "responses"}
 
@@ -106,10 +106,16 @@ def _has_output_limit(values):
     return isinstance(values, dict) and any(key in values for key in _OUTPUT_LIMITS)
 
 
-def _claude(mapping):
-    for field in _CAPABILITIES:
+def _token_limits(mapping):
+    for field in TOKEN_LIMITS:
         mapping.put(field, field)
-    return set(_CAPABILITIES)
+    return set(TOKEN_LIMITS)
+
+
+def _claude(mapping):
+    supported = _token_limits(mapping)
+    mapping.put("tool_search", "tool_search")
+    return supported | {"tool_search"}
 
 
 def _codex(mapping):
@@ -164,7 +170,14 @@ def _tau2(mapping):
     return {"max_output_tokens"}
 
 
-_MAPPERS = {"claude": _claude, "codex": _codex, "terminus": _terminus, "mini": _mini, "tau2": _tau2}
+_MAPPERS = {
+    "claude": _claude,
+    "codex": _codex,
+    "terminus": _terminus,
+    "mini": _mini,
+    "tau2": _tau2,
+    "token-limits": _token_limits,
+}
 
 
 def resolve_capabilities(harness, models, *, kwargs=None, model_prefix="models"):

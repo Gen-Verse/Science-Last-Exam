@@ -6,11 +6,13 @@ import asyncio
 import gzip
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import zlib
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,11 +37,54 @@ from phai_eval.contracts.packages.gpu_passthrough import (
     parse_visible_gpu_ids,
     task_gpu_count,
 )
+from phai_eval.relay.server import LOOPBACK
 from phai_eval.runners.build_args import OFFICIAL_MIRRORS as OFFICIAL_MIRRORS
 from phai_eval.runners.build_args import build_args
+from phai_eval.runners.compose_network import (
+    flatten_egress_services,
+    main_network_isolated,
+    public_default_owners,
+    supported_network_mode,
+)
 from phai_eval.runners.constants import RUN_LABEL
 from phai_eval.runners.docker_upload import DockerUploadEnvironment
 from phai_eval.runners.gui_controller import consume_control_network
+from phai_eval.runners.uds_relay import UDS_CONTAINER_DIR, start_container_bridge
+from phai_eval.sdk.redaction import redact_text
+
+
+def _network_owners(doc, services, egress):
+    """Only implicit default-network owners can receive a detachable public bridge."""
+    networks = doc.get("networks") or {}
+    error = "Task-defined Compose networks cannot enforce local phase isolation"
+    if not isinstance(networks, dict) or egress in services:
+        raise ValueError(error)
+    for network in networks.values():
+        if (
+            not isinstance(network, dict)
+            or network.get("internal") is not True
+            or network.get("driver", "bridge") != "bridge"
+            or set(network) - {"driver", "internal"}
+        ):
+            raise ValueError(error)
+    owners = []
+    for name, service in services.items():
+        if not isinstance(name, str) or name.startswith("-") or not isinstance(service, dict):
+            raise ValueError(error)
+        if "network_mode" in service:
+            if not supported_network_mode(name, service, services, egress):
+                raise ValueError(error)
+        elif "networks" in service:
+            attached = service["networks"]
+            if (
+                not isinstance(attached, (list, dict))
+                or not attached
+                or set(attached) - networks.keys()
+            ):
+                raise ValueError(error)
+        else:
+            owners.append(name)
+    return public_default_owners(doc, owners)
 
 
 def _clean_authored_doc(doc: dict, environment_dir: Path) -> dict:
@@ -75,9 +120,9 @@ def _build_source(root: Path, build: str | dict) -> str:
     return path.read_text() if path.is_file() else ""
 
 
-def _docker(*args, check=True):
+def _docker(*args, check=True, timeout=300):
     return subprocess.run(
-        ["docker", *args], capture_output=True, text=True, timeout=300, check=check
+        ["docker", *args], capture_output=True, text=True, timeout=timeout, check=check
     )
 
 
@@ -218,12 +263,55 @@ def trial_network(run_id: str, root: Path):
         _docker("network", "rm", internal, check=False)
 
 
+# Harbor constructs separate verifier environments from serialized kwargs. Keep the
+# trial's diagnostic sink out of those kwargs and share it across its asyncio tasks.
+_SERVICE_EVIDENCE = ContextVar("service_evidence", default=None)
+_INSPECT_TIMEOUT = 5
+_STATE_FIELDS = ("Status", "ExitCode", "OOMKilled", "StartedAt", "FinishedAt", "Error")
+_INSPECT_FORMAT = (
+    '{"service":{{json (index .Config.Labels "com.docker.compose.service")}},"State":{'
+    + ",".join('"' + key + '":{{json .State.' + key + "}}" for key in _STATE_FIELDS)
+    + '},"RestartCount":{{json .RestartCount}}}'
+)
+
+
+@contextmanager
+def service_evidence(receipt):
+    evidence = {}
+    token = _SERVICE_EVIDENCE.set(evidence)
+    try:
+        yield
+    finally:
+        _SERVICE_EVIDENCE.reset(token)
+        receipt.update(evidence)
+
+
+def _inspect_service(container, environment):
+    result = _docker(
+        "inspect",
+        "--type",
+        "container",
+        "--format",
+        _INSPECT_FORMAT,
+        container,
+        timeout=_INSPECT_TIMEOUT,
+    )
+    inspected = json.loads(result.stdout)
+    state = {key: inspected["State"][key] for key in _STATE_FIELDS}
+    state["RestartCount"] = inspected["RestartCount"]
+    state["Error"] = redact_text(state["Error"])
+    if state["OOMKilled"] or state["ExitCode"] or state["RestartCount"] or state["Error"]:
+        return {"service": inspected["service"], "environment": environment, "state": state}
+    return None
+
+
 class LocalDockerEnvironment(DockerUploadEnvironment):
     def __init__(
         self,
         *args,
         run_id,
         local_mounts,
+        relay_uds_dir=None,
         sidecar_image=None,
         internal_network=None,
         public_network=None,
@@ -239,10 +327,14 @@ class LocalDockerEnvironment(DockerUploadEnvironment):
         self._local_mounts = local_mounts
         self._labels = {RUN_LABEL: run_id}
         self._overlay = None
+        self._inspected = set()
         self._public = False
         self._owns_control = False
+        self._services = {}
+        self._bypass = ()
         self._replaces_authored = False
         super().__init__(*args, **kwargs)
+        self._relay_uds_dir = None if self._is_separate_verifier else relay_uds_dir
 
     @property
     def _is_separate_verifier(self) -> bool:
@@ -288,9 +380,9 @@ class LocalDockerEnvironment(DockerUploadEnvironment):
         await self._switch_internet(network_policy.network_mode == NetworkMode.PUBLIC)
 
     async def _switch_internet(self, public: bool):
-        if public == self._public:
+        if public == self._public or not self._public_services:
             return
-        containers = await self._run_docker_compose_command(["ps", "-q"])
+        containers = await self._run_docker_compose_command(["ps", "-q", *self._public_services])
         ids = (containers.stdout or "").split()
         if not ids:
             raise RuntimeError("No running containers to apply Docker network policy")
@@ -304,21 +396,39 @@ class LocalDockerEnvironment(DockerUploadEnvironment):
             )
         self._public = public
 
-    def _compose_overlay(self):
+    def _merge_env(self, env):
+        merged = super()._merge_env(env)
+        if not self._bypass:
+            return merged
+        values = merged or {}
+        inherited = [values.get(key, "") for key in ("NO_PROXY", "no_proxy")]
+        bypass = ",".join(dict.fromkeys(filter(None, [*inherited, *self._bypass])))
+        return {**values, "NO_PROXY": bypass, "no_proxy": bypass}
+
+    def _compose_inputs(self):
         authored = self._environment_docker_compose_path
-        doc = yaml.safe_load(authored.read_text()) if authored.exists() else {}
+        doc = (yaml.safe_load(authored.read_text()) or {}) if authored.exists() else {}
         # Harbor reuses the agent's kwargs for a separate verifier, whose
         # tests/ Compose file can omit services already validated on the agent.
         separate_verifier = self._is_separate_verifier
         control = self._verifier_control_network if separate_verifier else None
-        self._owns_control = consume_control_network(doc or {}, control)
-        services = {"main": {}, **(doc or {}).get("services", {})}
-        if (doc or {}).get("networks") or any(
-            "networks" in service or "network_mode" in service for service in services.values()
-        ):
-            raise ValueError("Task-defined Compose networks cannot enforce local phase isolation")
+        self._owns_control = consume_control_network(doc, control)
+        services = {"main": {}, **doc.get("services", {})}
+        self._services = services
+        self._public_services = _network_owners(doc, services, self._EGRESS_CONTROL_SERVICE_NAME)
+        self.phai_network_isolated = main_network_isolated(doc)
+        self._bypass = (
+            (LOOPBACK, "localhost", *services)
+            if self.phai_network_isolated or self._relay_uds_dir or len(services) > 1
+            else ()
+        )
+        return doc, control
+
+    def _compose_overlay(self):
+        doc, control = self._compose_inputs()
+        services = self._services.copy()
         gpu_count = task_gpu_count(self._effective_gpus, doc or None)
-        authored_deploy = bool((doc or {}).get("services", {}).get("main", {}).get("deploy"))
+        authored_deploy = bool(services["main"].get("deploy"))
         self._replaces_authored = self._owns_control or authored_deploy
         if self._enable_egress_control:
             services[self._EGRESS_CONTROL_SERVICE_NAME] = {}
@@ -326,6 +436,41 @@ class LocalDockerEnvironment(DockerUploadEnvironment):
         if gpu_count:
             devices = [gpu_device_reservation(_local_gpu_device_ids(gpu_count))]
             overrides["main"]["deploy"] = {"resources": {"reservations": {"devices": devices}}}
+        self._configure_builds(services, overrides)
+        self._configure_mounts(overrides)
+        network = (
+            {"external": True, "name": self._internal_network}
+            if self._internal_network
+            else {"labels": self._labels}
+        )
+        networks = {"default": network}
+        for name in doc.get("networks") or {}:
+            networks[name] = {"labels": self._labels}
+        if control:
+            if _docker("network", "inspect", "--", control, check=False).returncode == 0:
+                # Main shares the sidecar namespace when Harbor enforces egress.
+                owner = self._EGRESS_CONTROL_SERVICE_NAME if self._enable_egress_control else "main"
+                networks["control"] = {"external": True, "name": control}
+                overrides[owner]["networks"] = ["default", "control"]
+        overlay = {"services": overrides, "networks": networks}
+        # A service cannot both name its own networks and share a sidecar namespace,
+        # and Form B authored deploy count must be replaced rather than merged.
+        if self._replaces_authored:
+            cleaned = _clean_authored_doc(doc, self.environment_dir)
+            for name, service in cleaned.get("services", {}).items():
+                if "volumes" in overrides[name]:
+                    overrides[name]["volumes"] = [
+                        *service.get("volumes", []),
+                        *overrides[name]["volumes"],
+                    ]
+            if self._enable_egress_control:
+                # This overlay follows Harbor's sidecar overlay in Compose order.
+                for name in self._egress_controlled_service_names():
+                    cleaned.get("services", {}).get(name, {}).pop("network_mode", None)
+            return merge(cleaned, overlay)
+        return overlay
+
+    def _configure_builds(self, services, overrides):
         self._build_images = {}
         self._build_specs = {}
         for name, service in services.items():
@@ -340,36 +485,33 @@ class LocalDockerEnvironment(DockerUploadEnvironment):
             self._build_images[name] = image
             self._build_specs[name] = service.get("build", ".")
             overrides[name].update(image=image, pull_policy="never")
+
+    def _configure_mounts(self, overrides):
         for service, volumes in self._local_mounts.items():
             if service not in overrides:
-                if separate_verifier:
+                if self._is_separate_verifier:
                     continue
                 raise ValueError(f"Unknown mount service {service!r}")
-            overrides[service]["volumes"] = volumes
-        network = (
-            {"external": True, "name": self._internal_network}
-            if self._internal_network
-            else {"labels": self._labels}
-        )
-        networks = {"default": network}
-        if control:
-            if _docker("network", "inspect", "--", control, check=False).returncode == 0:
-                # Main shares the sidecar namespace when Harbor enforces egress.
-                owner = self._EGRESS_CONTROL_SERVICE_NAME if self._enable_egress_control else "main"
-                networks["control"] = {"external": True, "name": control}
-                overrides[owner]["networks"] = ["default", "control"]
-        overlay = {"services": overrides, "networks": networks}
-        # A service cannot both name its own networks and share a sidecar namespace,
-        # and Form B authored deploy count must be replaced rather than merged.
-        if self._replaces_authored:
-            return merge(_clean_authored_doc(doc or {}, self.environment_dir), overlay)
-        return overlay
+            overrides[service]["volumes"] = list(volumes)
+        if self._relay_uds_dir:
+            overrides["main"].setdefault("volumes", []).append(
+                {
+                    "type": "bind",
+                    "source": str(self._relay_uds_dir),
+                    "target": UDS_CONTAINER_DIR,
+                    "read_only": True,
+                    "bind": {"create_host_path": False},
+                }
+            )
 
     def _egress_controlled_service_names(self):
+        if not self._services:
+            self._compose_inputs()
         names = super()._egress_controlled_service_names()
         if self._owns_control and "main" not in names:
             names.append("main")
-        return names
+        owners = [name for name in names if name in self._public_services]
+        return flatten_egress_services(owners, self._services)
 
     @property
     def _docker_compose_paths(self):
@@ -385,10 +527,63 @@ class LocalDockerEnvironment(DockerUploadEnvironment):
         await super().start(force_build=False)
         if self._internal_network:
             await self._switch_internet(self.network_policy.network_mode == NetworkMode.PUBLIC)
+        if self._relay_uds_dir:
+            await start_container_bridge(self)
+
+    async def _collect_service_state(self, *services):
+        evidence = _SERVICE_EVIDENCE.get()
+        if evidence is None:
+            return
+        environment = self.environment_dir.name
+
+        def missing(operation, exc):
+            evidence.setdefault("service_inspection_errors", []).append(
+                {
+                    "environment": environment,
+                    "operation": operation,
+                    "error_type": type(exc).__name__,
+                }
+            )
+
+        try:
+            # Include stopped containers, and never interpret Compose warnings as IDs.
+            listing = await self._run_docker_compose_command(
+                ["ps", "--all", "--quiet", *services], timeout_sec=_INSPECT_TIMEOUT
+            )
+        except Exception as exc:  # noqa: BLE001 - never include raw Compose output in the receipt
+            missing("ps", exc)
+            return
+        try:
+            async with asyncio.timeout(10):
+                for container in (listing.stdout or "").splitlines():
+                    if not re.fullmatch(r"[a-f0-9]{12,64}", container):
+                        continue
+                    if container in self._inspected:
+                        continue
+                    try:
+                        row = await asyncio.to_thread(_inspect_service, container, environment)
+                    except Exception as exc:  # noqa: BLE001 - retain evidence from other services
+                        missing("inspect", exc)
+                        continue
+                    self._inspected.add(container)
+                    if row:
+                        evidence.setdefault("service_summary", []).append(row)
+        except TimeoutError as exc:
+            missing("inspect", exc)
+
+    async def stop_service(self, service: str):
+        # Harbor may stop main before collecting sidecar artifacts.
+        try:
+            await self._collect_service_state(service)
+        finally:
+            await super().stop_service(service)
 
     async def stop(self, delete: bool):
         try:
-            await super().stop(delete)
+            try:
+                await self._collect_service_state()
+            finally:
+                await super().stop(delete)
         finally:
             if self._overlay:
                 self._overlay_dir.cleanup()

@@ -16,7 +16,7 @@ MODEL_ALIASES = (
 )
 
 
-def launch(token, base_url, model, logs, parameters, *, coding_tools=True):
+def launch(token, base_url, model, logs, parameters, *, coding_tools=True, executable=None):
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": logs + "/home",
@@ -51,7 +51,7 @@ def launch(token, base_url, model, logs, parameters, *, coding_tools=True):
         # Bun's socket idle timer otherwise silently caps the configured deadline.
         env["API_FORCE_IDLE_TIMEOUT"] = "false"
     argv = [
-        native_installation(parameters.get("version", CLAUDE_VERSION))[1],
+        executable or native_installation(parameters.get("version", CLAUDE_VERSION))[1],
         "-p",
         "--output-format",
         "stream-json",

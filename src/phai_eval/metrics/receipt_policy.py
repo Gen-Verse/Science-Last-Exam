@@ -103,9 +103,11 @@ EVIDENCE_CAUSE = {
 }
 
 
-def _cause(receipt, category, *, polluted=False):
+def _cause(receipt, category, *, polluted=False, oom=None):
     if polluted:
         return dict(EVIDENCE_CAUSE)
+    if oom is not None:
+        return oom
     # Replay's formal verifier result can accompany a generation startup fault.
     # Retain the exception from the stage that supplied that infrastructure evidence.
     stages = (receipt.get("generation"), receipt.get("replay"))
@@ -188,6 +190,37 @@ def _cause(receipt, category, *, polluted=False):
     }
 
 
+def _oom_cause(receipt, *, require_exit):
+    # Only the final attempt and its paired replay stages can invalidate this reward.
+    # Exit 137 alone can also mean an explicit SIGKILL.
+    for stage in (receipt, receipt.get("generation"), receipt.get("replay")):
+        if not isinstance(stage, dict):
+            continue
+        services = stage.get("service_summary")
+        if not isinstance(services, list):
+            continue
+        for service in services:
+            if not isinstance(service, dict):
+                continue
+            state = service.get("state", {})
+            if not isinstance(state, dict):
+                continue
+            flag = state.get("OOMKilled", state.get("oom_killed", service.get("oom_killed")))
+            if flag is not True or (require_exit and state.get("Status") not in ("exited", "dead")):
+                continue
+            name = service.get("service") or "unknown"
+            environment = service.get("environment") or "unknown"
+            role = (
+                "verifier" if environment == "tests" else "agent" if name == "main" else "service"
+            )
+            return {
+                "role": role,
+                "exception_type": "container_oom",
+                "message": f"Out-of-memory kill in container {name} ({environment})"[:500],
+            }
+    return None
+
+
 class Assessment(NamedTuple):
     category: Category
     cause: dict
@@ -221,7 +254,8 @@ def assess(receipt, *, metrics=None, mode=None) -> Assessment:
     )
     status = receipt.get("native_status")
     failure = receipt.get("failure_category")
-    exception = ((receipt.get("result") or {}).get("exception_info") or {}).get("exception_type")
+    exception_info = (receipt.get("result") or {}).get("exception_info")
+    exception = (exception_info or {}).get("exception_type")
     # A sampling Run runs no verifier, so no verifier-derived evidence classifies
     # its trials: no reward, no verifier status, no grader error (ADR 0060). A
     # service-reward task whose file is missing is not a grader failure there --
@@ -273,9 +307,31 @@ def assess(receipt, *, metrics=None, mode=None) -> Assessment:
     # verifier reward -- Harbor grades the interrupted workspace and often writes
     # 0.0 -- measures that, not the model. Unlike the rule above this needs no
     # reward: a timeout at a measured 40 tok/s is infrastructure's whether or not
-    # a grade followed. A timeout at or above the floor keeps the category it has
-    # always had, as does one on a receipt that recorded no timing at all.
+    # a grade followed. Healthy or missing timing leaves the remaining rules
+    # to determine the category.
     stream_rule = (is_slow_stream_timeout(receipt), Category.CALL_FAILURE)
+    # Docker also flags a killed child that the agent recovered from. Rollouts
+    # expect no reward, and a timeout alone can still leave a valid partial score.
+    verifier_failed = grader_error or verifier in ("failed", "unknown")
+    agent_exception = receipt.get("agent_exception_type")
+    interrupted = (
+        (reward is None and not rollout)
+        or verifier_failed
+        or exception_info is not None
+        or bool(agent_exception)
+        or (rollout and receipt.get("status") == "failed")
+    )
+    oom = None
+    if not native and not legacy and interrupted:
+        require_exit = (
+            reward is not None
+            and reward > 0
+            and not verifier_failed
+            and (exception or agent_exception) == "AgentTimeoutError"
+            and agent_exception in (None, "AgentTimeoutError")
+        )
+        oom = _oom_cause(receipt, require_exit=require_exit)
+    oom_rule = (oom is not None, Category.ENVIRONMENT_FAILURE)
     rules = (
         (bool(_controller_failure(receipt)), Category.ENVIRONMENT_FAILURE),
         (failure == "platform_failure", Category.PLATFORM_FAILURE),
@@ -284,6 +340,7 @@ def assess(receipt, *, metrics=None, mode=None) -> Assessment:
         (blocked_upstream, Category.CALL_FAILURE),
         evidence_rule,
         stream_rule,
+        oom_rule,
         (agent_did_not_start(receipt), Category.ENVIRONMENT_FAILURE),
         (native and status == "scored", Category.SCORED),
         (native and status == "scorer_error", Category.GRADER_ERROR),
@@ -322,6 +379,10 @@ def assess(receipt, *, metrics=None, mode=None) -> Assessment:
         (True, Category.UNSCORED),
     )
     matched = next(rule for rule in rules if rule[0])
-    return Assessment(
-        matched[1], _cause(receipt, matched[1], polluted=matched is evidence_rule), original_reward
+    cause = _cause(
+        receipt,
+        matched[1],
+        polluted=matched is evidence_rule,
+        oom=oom if matched is oom_rule else None,
     )
+    return Assessment(matched[1], cause, original_reward)

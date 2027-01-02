@@ -1,12 +1,9 @@
 """Single source of the pinned native archive and its verified worker installer."""
 
-import fcntl
 import hashlib
 import json
-import shutil
 import subprocess
 import tarfile
-import tempfile
 import tomllib
 from pathlib import Path
 
@@ -74,6 +71,7 @@ ARCHIVES = {
 _ORIGIN = "https://registry.npmjs.org"
 _NATIVE = Path("package/vendor/x86_64-unknown-linux-musl")
 _BINARY = _NATIVE / "bin/codex"
+_PACKAGE = _NATIVE / "codex-package.json"
 
 
 def archive_spec(version):
@@ -83,7 +81,7 @@ def archive_spec(version):
 
 
 def _files(spec):
-    return (*(_NATIVE / name for name in spec["binaries"]), _NATIVE / "codex-package.json")
+    return (*(_NATIVE / name for name in spec["binaries"]), _PACKAGE)
 
 
 def codex_archive_download_command(version=CODEX_VERSION):
@@ -132,23 +130,32 @@ def _version_matches(binary, version=CODEX_VERSION):
         return False
 
 
-def _complete(root, version=CODEX_VERSION):
-    spec = archive_spec(version)
+def _verified_files(root, spec):
+    marker_path = root / "complete.json"
+    files = _files(spec)
     try:
-        marker = json.loads((root / "complete.json").read_text())
+        if root.is_symlink() or marker_path.is_symlink() or not marker_path.is_file():
+            return False
+        marker = json.loads(marker_path.read_text())
         return (
-            not root.is_symlink()
-            and marker["archive_sha512"] == spec["sha512"]
+            marker["archive_sha512"] == spec["sha512"]
+            and not any((root / parent).is_symlink() for name in files for parent in name.parents)
             and all(
                 (root / name).is_file()
                 and not (root / name).is_symlink()
                 and marker["files"][str(name)] == _sha256(root / name)
-                for name in _files(spec)
+                for name in files
             )
-            and _version_matches(root / _BINARY, version)
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
+
+
+def _complete(root, version=CODEX_VERSION):
+    # Package-test seeds may be read-only and are never repaired.
+    return _verified_files(root, archive_spec(version)) and _version_matches(
+        root / _BINARY, version
+    )
 
 
 def ensure_codex(cache_dir, *, version=CODEX_VERSION, archive_path=None, download_env=None):
@@ -156,63 +163,63 @@ def ensure_codex(cache_dir, *, version=CODEX_VERSION, archive_path=None, downloa
 
     ``archive_path`` supplies an offline archive, subject to the same SHA512 pin.
     ``download_env`` overlays the minimal worker environment for downloads.
-    An interprocess lock and atomic directory rename keep incomplete installs out
-    of the cache. Each reuse verifies both installed binaries and Codex's version.
     """
+    # Standalone archive metadata and stream consumers do not load the worker SDK.
+    from phai_eval.sdk.harness_runtime import (
+        ensure_tree_readable,
+        heal_file_mode,
+        locked_cache_entry,
+    )
+
     spec = archive_spec(version)
     cache = Path(cache_dir).expanduser().resolve()
-    cache.mkdir(parents=True, exist_ok=True)
-    target = cache / f"codex-{version}"
-    with (cache / f"codex-{version}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if _complete(target, version):
-            return target / _BINARY
-        with tempfile.TemporaryDirectory(prefix=".codex-install-", dir=cache) as temporary:
-            stage = Path(temporary)
-            archive = Path(archive_path) if archive_path is not None else stage / "codex.tgz"
-            if archive_path is None:
-                env = host_bootstrap_env(download_env)
-                for binary in ("curl", "bash", "sha512sum"):
-                    require_host_binary(binary, env)
-                subprocess.run(
-                    ["bash", "-ec", codex_archive_download_command(version)],
-                    env={
-                        **env,
-                        "stage": str(stage),
-                    },
-                    check=True,
-                )
-            with archive.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha512").hexdigest()
-            if digest != spec["sha512"]:
-                raise ValueError("Codex archive SHA512 does not match pinned archive")
-            install = stage / "install"
-            install.mkdir()
-            with tarfile.open(archive, "r:gz") as bundle:
-                # Extract only required regular files; links and unrelated archive
-                # entries can never create paths outside this staging directory.
-                for relative in _files(spec):
-                    member = bundle.getmember(relative.as_posix())
-                    if not member.isfile():
-                        raise ValueError(f"Codex archive member must be regular: {relative}")
-                    bundle.extract(member, install, filter="data")
-                    (install / relative).chmod(
-                        0o755 if relative != _NATIVE / "codex-package.json" else 0o644
-                    )
-            if not _version_matches(install / _BINARY, version):
-                raise ValueError("Codex binary version does not match pinned version")
-            (install / "complete.json").write_text(
-                json.dumps(
-                    {
-                        "archive_sha512": spec["sha512"],
-                        "files": {str(name): _sha256(install / name) for name in _files(spec)},
-                    },
-                    sort_keys=True,
-                )
+    name = f"codex-{version}"
+
+    def is_valid(root):
+        if not _verified_files(root, spec):
+            return False
+        # A hit may have lost execute bits. Restore them before the version probe.
+        for binary in spec["binaries"]:
+            heal_file_mode(root / _NATIVE / binary, 0o755)
+        heal_file_mode(root / _PACKAGE)
+        heal_file_mode(root / "complete.json")
+        ensure_tree_readable(root)
+        if _version_matches(root / _BINARY, version):
+            return True
+        if root == cache / name:
+            return False
+        raise ValueError("Codex binary version does not match pinned version")
+
+    def build(install):
+        stage = install.parent
+        archive = Path(archive_path) if archive_path is not None else stage / "codex.tgz"
+        if archive_path is None:
+            env = host_bootstrap_env(download_env)
+            for binary in ("curl", "bash", "sha512sum"):
+                require_host_binary(binary, env)
+            subprocess.run(
+                ["bash", "-ec", codex_archive_download_command(version)],
+                env={**env, "stage": str(stage)},
+                check=True,
             )
-            if target.is_symlink():
-                target.unlink()
-            elif target.exists():
-                shutil.rmtree(target)
-            install.rename(target)
-        return target / _BINARY
+        with archive.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha512").hexdigest()
+        if digest != spec["sha512"]:
+            raise ValueError("Codex archive SHA512 does not match pinned archive")
+        with tarfile.open(archive, "r:gz") as bundle:
+            for relative in _files(spec):
+                member = bundle.getmember(relative.as_posix())
+                if not member.isfile():
+                    raise ValueError(f"Codex archive member must be regular: {relative}")
+                bundle.extract(member, install, filter="data")
+        (install / "complete.json").write_text(
+            json.dumps(
+                {
+                    "archive_sha512": spec["sha512"],
+                    "files": {str(name): _sha256(install / name) for name in _files(spec)},
+                },
+                sort_keys=True,
+            )
+        )
+
+    return locked_cache_entry(cache, name, is_valid=is_valid, build=build) / _BINARY

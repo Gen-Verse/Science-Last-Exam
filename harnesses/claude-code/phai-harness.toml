@@ -1,5 +1,5 @@
 schema_version = 1
-version = "claude-code-phai.20"
+version = "claude-code-phai.21"
 agent = "claude_code_agent:PlatformClaudeCode"
 
 [runtime]

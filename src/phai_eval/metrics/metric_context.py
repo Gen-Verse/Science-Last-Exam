@@ -6,9 +6,11 @@ import threading
 from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
+from stat import S_ISDIR
 
 from phai_eval.contracts.base.benchmark_types import benchmark_type
-from phai_eval.contracts.packages.benchmark_manifest import benchmark_manifest as benchmark_manifest
+from phai_eval.contracts.base.file_signature import cached_file, copy_declaration, declaration_path
+from phai_eval.contracts.packages.benchmark_manifest import benchmark_manifest as _read_benchmark
 from phai_eval.contracts.packages.evaluation_parameters import (
     parameter_schema,
     resolve_harness_parameters,
@@ -31,14 +33,37 @@ from phai_eval.contracts.scoring.metric_contract import (
 from phai_eval.sdk.rewards import scalar
 
 
+def _benchmark_path(root):
+    return declaration_path(root, "phai-benchmark.toml")
+
+
+@cached_file
+def _benchmark(path):
+    return _read_benchmark(path.parent)
+
+
+def benchmark_manifest(root):
+    return copy_declaration(_benchmark(_benchmark_path(root)))
+
+
+@cached_file
+def _benchmark_metrics(path):
+    # Role and task metadata readers accept declarations without a valid metric
+    # contract, so normalize only when a caller asks to resolve the metrics.
+    metrics = _benchmark(path).get("metrics")
+    return validate_contract(metrics) if is_v1(metrics) else metrics
+
+
 def resolve_metric_contract(config, benchmark_root, package=None):
     native = benchmark_type(config.get("harness", {})).package
     if native:
         path = Path(package) / "phai-harness.toml" if package else None
         declaration = read_harness_manifest(path) if path and path.is_file() else {}
+        owned = declaration.get("metrics")
+        headline = declaration.get("headline")
     else:
-        declaration = benchmark_manifest(benchmark_root)
-    owned = declaration.get("metrics")
+        owned = _benchmark_metrics(_benchmark_path(benchmark_root))
+        headline = None
     authored = config.get("benchmark", {}).get("metrics")
     if not is_v1(owned) and not is_v1(authored):
         return None, None
@@ -48,9 +73,9 @@ def resolve_metric_contract(config, benchmark_root, package=None):
         raise ValueError("grader_error applies only to Harbor verifier rewards")
     if native and not is_v1(owned):
         raise ValueError("native v1 metrics require the package declaration")
-    if declaration.get("headline") or config.get("harness", {}).get("headline"):
+    if headline or config.get("harness", {}).get("headline"):
         raise ValueError("cannot mix v0 headline with v1 metrics")
-    contract = validate_contract(owned if is_v1(owned) else authored)
+    contract = copy_declaration(owned) if is_v1(owned) else validate_contract(authored)
     if owned is not None and not is_v1(owned):
         raise ValueError("cannot mix legacy metrics with v1")
     if authored is not None and metric_hash(authored) != metric_hash(contract):
@@ -128,70 +153,82 @@ def _metadata(value):
         for k, v in counts.items()
     ):
         raise ValueError("counts require nonnegative finite numbers")
-    return {"subset": subset, "groups": deepcopy(groups), "counts": deepcopy(counts)}
+    return {"subset": subset, "groups": groups.copy(), "counts": counts.copy()}
 
 
 _CONTENT_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _DISCOVER_CACHE_LOCK = threading.Lock()
-_DISCOVER_CACHE: OrderedDict[tuple[str, str | None], tuple[dict, ...]] = OrderedDict()
+_DISCOVER_CACHE: OrderedDict[tuple, tuple[dict, ...]] = OrderedDict()
 _DISCOVER_CACHE_MAX = 256
 
 
 def _discover_harbor_tasks(root: Path, manifest: str | None) -> list[dict]:
     """Discover Harbor tasks, caching immutable content-addressed ``inputs/<64-hex>`` trees."""
-    cacheable = (
-        root.parent.name == "inputs"
-        and bool(_CONTENT_DIGEST.fullmatch(root.name))
-        and root.is_dir()
-    )
-    if not cacheable:
+    if root.parent.name != "inputs" or not _CONTENT_DIGEST.fullmatch(root.name):
         return discover_tasks(root, manifest)
-    key = (str(root.resolve()), manifest, discover_tasks)
+    try:
+        info = root.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return discover_tasks(root, manifest)
+    if not S_ISDIR(info.st_mode):
+        return discover_tasks(root, manifest)
+    key = (root, info.st_dev, info.st_ino, manifest, discover_tasks)
     with _DISCOVER_CACHE_LOCK:
         cached = _DISCOVER_CACHE.get(key)
         if cached is not None:
             _DISCOVER_CACHE.move_to_end(key)
-            return deepcopy(list(cached))
+    if cached is not None:
+        return [copy_declaration(entry) for entry in cached]
     entries = discover_tasks(root, manifest)
+    snapshot = tuple(copy_declaration(entry) for entry in entries)
     with _DISCOVER_CACHE_LOCK:
-        _DISCOVER_CACHE[key] = tuple(deepcopy(entries))
+        _DISCOVER_CACHE[key] = snapshot
         _DISCOVER_CACHE.move_to_end(key)
         while len(_DISCOVER_CACHE) > _DISCOVER_CACHE_MAX:
             _DISCOVER_CACHE.popitem(last=False)
     return entries
 
 
+@cached_file
+def _task_metadata(path):
+    data = json.loads(path.read_text())
+    if (
+        set(data) != {"schema_version", "tasks"}
+        or type(data["schema_version"]) is not int
+        or data["schema_version"] != 1
+        or not isinstance(data["tasks"], list)
+    ):
+        raise ValueError("invalid task metadata manifest")
+    result = {}
+    for task in data["tasks"]:
+        if set(task) != {"id", "metric_context"} or task["id"] in result:
+            raise ValueError("duplicate or unknown metadata task ID")
+        result[task["id"]] = task["metric_context"]
+    return result
+
+
 def task_contexts(entries, root, *, native=False):
     metadata = {t["id"]: t.get("metric_context", {}) for t in entries}
-    manifest = {} if native else benchmark_manifest(root)
+    manifest = {} if native else _benchmark(_benchmark_path(root))
     if "task_metadata" in manifest:
         path = manifest["task_metadata"]
         if not isinstance(path, str) or not path:
             raise ValueError("task_metadata requires a relative path")
-        data = json.loads(safe_relative(root, path).read_text())
-        if (
-            set(data) != {"schema_version", "tasks"}
-            or type(data["schema_version"]) is not int
-            or data["schema_version"] != 1
-            or not isinstance(data["tasks"], list)
-        ):
-            raise ValueError("invalid task metadata manifest")
-        seen = set()
-        for task in data["tasks"]:
-            if (
-                set(task) != {"id", "metric_context"}
-                or task["id"] in seen
-                or task["id"] not in metadata
-            ):
-                raise ValueError("duplicate or unknown metadata task ID")
-            seen.add(task["id"])
-            metadata[task["id"]] = task["metric_context"]
+        # A plain filename stays in its parent unless it is a symlink. Resolve
+        # nested paths and links on every call, even if their bytes are cached.
+        candidate = declaration_path(root, path)
+        if candidate.name != path or path == ".." or candidate.is_symlink():
+            candidate = safe_relative(root, path)
+        overrides = _task_metadata(candidate)
+        if not overrides.keys() <= metadata.keys():
+            raise ValueError("duplicate or unknown metadata task ID")
+        metadata.update(overrides)
     return {key: _metadata(value) for key, value in metadata.items()}
 
 
 def freeze_metric_context(contract, config, benchmark_root, package=None):
     native = benchmark_type(config.get("harness", {})).package
-    root = Path(benchmark_root)
+    root = benchmark_root if isinstance(benchmark_root, Path) else Path(benchmark_root)
     manifest_name = config["benchmark"].get("manifest")
     entries = (
         discover_native_tasks(root, manifest_name)
