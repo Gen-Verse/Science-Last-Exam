@@ -84,8 +84,26 @@ def test_gemini_protocol_contract_usage_and_probes():
         ":streamGenerateContent",
     )
     assert proto.matches_path("/v1/chat/completions") is None
-    for bad_model in (".", "..", "a/b", "foo%2Fbar", "foo%3Fbar", "foo%23bar", "foo\\bar"):
+    invalid_segments = [("", "a"), ("a", ""), ("a", "", "b"), ("a", "..", "b"), ("a", ".", "b")]
+    invalid_ids = [
+        "",
+        ".",
+        "..",
+        "a%2Fb",
+        "a?b",
+        "a#b",
+        "foo%3Fbar",
+        "foo%23bar",
+        "foo\\bar",
+        "a:b",
+        "a b",
+        "a/é",
+    ]
+    invalid_ids.extend("/".join(segments) for segments in invalid_segments)
+    for bad_model in invalid_ids:
         assert proto.matches_path(f"/v1beta/models/{bad_model}:generateContent") is None
+        with pytest.raises(ValueError, match="invalid Gemini model ID"):
+            Model(base_url="https://example.invalid", name=bad_model, provider="google-gemini")
     assert proto.headers("k1") == {"x-goog-api-key": "k1"}
     assert get_agent_protocol("google-gemini", "google-gemini") is proto
     with pytest.raises(ValueError):
@@ -120,6 +138,25 @@ def test_gemini_protocol_contract_usage_and_probes():
     }
     scanner = FirstTokenScanner("google-gemini")
     assert scanner.feed(f"data: {json.dumps(sample)}\n\n".encode())
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "a/b",
+        "google/gemini-2.5-pro",
+        "google/gemini-4-neon",
+        "publishers/google/models/gemini-2.5-pro",
+    ],
+)
+def test_gemini_model_ids_preserve_path_segments(model_id):
+    model = Model(base_url="https://example.invalid", name=model_id, provider="google-gemini")
+    assert model.name == model_id
+    for action in (":generateContent", ":streamGenerateContent"):
+        assert GeminiProtocol.matches_path(f"{GeminiProtocol.request_path}/{model_id}{action}") == (
+            model_id,
+            action,
+        )
 
 
 def test_model_and_harness_manifest_accept_google_gemini():
@@ -162,8 +199,13 @@ def test_local_model_relay_routes_google_gemini_with_x_goog_api_key(tmp_path):
                     },
                 }
                 raw = json.dumps(payload).encode()
+                stream = self.path.endswith(":streamGenerateContent?alt=sse")
+                if stream:
+                    raw = b"data: " + raw + b"\n\n"
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_header(
+                    "Content-Type", "text/event-stream" if stream else "application/json"
+                )
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -179,15 +221,23 @@ def test_local_model_relay_routes_google_gemini_with_x_goog_api_key(tmp_path):
                     return None
 
             source = CredentialAndRedactionSource(EmptyCreds())
+            base_url = f"http://127.0.0.1:{port}"
+            prefix = "gateway"
+            model = {
+                "base_url": base_url,
+                "name": "test-model",
+                "provider": "google-gemini",
+                "api_key": "local-gemini-secret",
+                "agent_protocol": "google-gemini",
+            }
             with LocalModelRelay(
                 {
                     "agent": {
-                        "base_url": f"http://127.0.0.1:{port}",
-                        "name": "test-model",
-                        "provider": "google-gemini",
-                        "api_key": "local-gemini-secret",
-                        "agent_protocol": "google-gemini",
-                    }
+                        **model,
+                        "base_url": f"{base_url}/{prefix}",
+                        "name": "google/gemini-2.5-pro",
+                    },
+                    "judge": model,
                 },
                 source,
                 tmp_path / "capture.jsonl",
@@ -195,26 +245,45 @@ def test_local_model_relay_routes_google_gemini_with_x_goog_api_key(tmp_path):
             ) as local_relay:
                 token = local_relay.mint_token("agent")
                 async with httpx.AsyncClient() as client:
+                    models = f"{local_relay.api_root}/v1beta/models"
+                    headers = {"x-goog-api-key": token}
+                    body = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+                    judge = await client.post(
+                        f"{models}/test-model:generateContent",
+                        headers={"x-goog-api-key": local_relay.mint_token("judge")},
+                        json=body,
+                    )
+                    assert judge.status_code == 200
                     resp = await client.post(
-                        f"{local_relay.api_root}/v1beta/models/test-model:generateContent",
-                        headers={"x-goog-api-key": token},
-                        json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+                        f"{models}/google/gemini-2.5-pro:generateContent",
+                        headers=headers,
+                        json=body,
                     )
                     assert resp.status_code == 200
+                    stream = await client.post(
+                        f"{models}/google/gemini-2.5-pro:streamGenerateContent?alt=sse",
+                        headers=headers,
+                        json=body,
+                    )
+                    assert stream.status_code == 200
+                    assert stream.content.startswith(b"data: ")
                     for bad_model in ("..", "foo%2Fbar", "foo%3Fbar", "foo%23bar"):
                         bad = await client.post(
-                            f"{local_relay.api_root}/v1beta/models/{bad_model}:generateContent",
-                            headers={"x-goog-api-key": token},
+                            f"{models}/{bad_model}:generateContent",
+                            headers=headers,
                             json={"contents": []},
                         )
                         assert bad.status_code == 404
                     wrong = await client.post(
-                        f"{local_relay.api_root}/v1beta/models/{'wrong-model'}:generateContent",
-                        headers={"x-goog-api-key": token},
-                        json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+                        f"{models}/other/gemini-2.5-pro:generateContent", headers=headers, json=body
                     )
                     assert wrong.status_code == 400
-            assert seen == [("/v1beta/models/test-model:generateContent", "local-gemini-secret")]
+            upstream = f"/{prefix}/v1beta/models/google/gemini-2.5-pro"
+            assert seen == [
+                ("/v1beta/models/test-model:generateContent", "local-gemini-secret"),
+                (f"{upstream}:generateContent", "local-gemini-secret"),
+                (f"{upstream}:streamGenerateContent?alt=sse", "local-gemini-secret"),
+            ]
         finally:
             server.shutdown()
 

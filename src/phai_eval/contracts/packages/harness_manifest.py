@@ -7,8 +7,10 @@ from typing import Annotated, Literal
 from pydantic import Field, JsonValue, model_validator
 
 from phai_eval.contracts.base.benchmark_types import benchmark_type, reject_removed_kind
+from phai_eval.contracts.base.file_signature import cached_file, copy_declaration
 from phai_eval.contracts.base.layout import MODEL_ROLE
 from phai_eval.contracts.base.strict import Strict
+from phai_eval.contracts.packages.evaluation_parameters import _raw_manifest, read_parameters
 from phai_eval.contracts.scoring.benchmark_metrics import SuccessDefinition, resolve_success
 from phai_eval.contracts.scoring.headline import validate_headline
 from phai_eval.contracts.scoring.metric_contract import is_v1, validate_contract
@@ -48,13 +50,17 @@ class ReasoningEvidence(Strict):
     when_kwargs: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+CapabilityFamily = Literal["claude", "codex", "tau2", "mini", "terminus", "token-limits"]
+TOKEN_LIMITS = ("context_window", "max_output_tokens")
+
+
 class HarnessModel(Strict):
     """Wire protocols supported by a package and its native connection binding."""
 
     protocols: list[
         Literal["openai-chat", "openai-responses", "anthropic-messages", "google-gemini"]
     ] = Field(min_length=1)
-    capabilities: Literal["claude", "codex", "tau2", "mini", "terminus"] | None = None
+    capabilities: CapabilityFamily | None = None
     connection: Literal["openai", "anthropic", "gemini"]
     agent_protocol: (
         Literal["openai-chat", "openai-responses", "anthropic-messages", "google-gemini"] | None
@@ -116,11 +122,39 @@ class HarnessSelfCheck(Strict):
         return self
 
 
+def discover_harnesses(root):
+    """Read the packages present in a checkout or portable export."""
+    return {
+        package: read_harness_manifest(manifest)
+        for package in sorted(Path(root).iterdir())
+        if (manifest := package / "phai-harness.toml").is_file()
+    }
+
+
+def _model_declaration(parameters, declaration):
+    binding = HarnessModel.model_validate(declaration["model"])
+    if binding.agent_protocol is not None:
+        if benchmark_type(declaration).package:
+            raise ValueError("model.agent_protocol requires Harbor kind")
+        # Persist the binding for consumers that only receive the resolved declaration.
+        if binding.capabilities is None and parameters.is_file():
+            schema = read_parameters(parameters)
+            if all(schema.get(key, {}).get("type") == "integer" for key in TOKEN_LIMITS):
+                binding.capabilities = "token-limits"
+    return binding.model_dump(exclude_none=True)
+
+
 def read_harness_manifest(path):
     """Validate declaration structure before a loader merges user overrides."""
-    path = Path(path)
+    if not isinstance(path, Path):
+        path = Path(path)
+    return copy_declaration(_validated_manifest(path, path.with_name("parameters.toml")))
+
+
+@cached_file
+def _validated_manifest(path, parameters):
     try:
-        declaration = tomllib.loads(path.read_text())
+        declaration = _raw_manifest(path).copy()
     except tomllib.TOMLDecodeError as error:
         raise ValueError(f"{path}: invalid TOML: {error}") from error
     reject_removed_kind(declaration.get("kind"))
@@ -133,11 +167,7 @@ def read_harness_manifest(path):
     if "headline" in declaration:
         declaration["headline"] = validate_headline(declaration["headline"])
     if "model" in declaration:
-        declaration["model"] = HarnessModel.model_validate(declaration["model"]).model_dump(
-            exclude_none=True
-        )
-        if declaration["model"].get("agent_protocol") and benchmark_type(declaration).package:
-            raise ValueError("model.agent_protocol requires Harbor kind")
+        declaration["model"] = _model_declaration(parameters, declaration)
     if "reasoning_evidence" in declaration:
         declaration["reasoning_evidence"] = ReasoningEvidence.model_validate(
             declaration["reasoning_evidence"]

@@ -1,5 +1,5 @@
 schema_version = 1
-version = "antigravity-cli-phai.2"
+version = "antigravity-cli-phai.3"
 agent = "antigravity_agent:PlatformAntigravity"
 
 [runtime]

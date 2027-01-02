@@ -13,11 +13,19 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
+from phai_eval.contracts.packages.harness_manifest import discover_harnesses
 from phai_eval.contracts.packages.trial_status import capture_complete
 from phai_eval.metrics.scores import score_row
 from phai_eval.relay.capture import MODEL_CAPTURE_FILE
 from phai_eval.relay.credentials import CredentialAndRedactionSource
 from phai_eval.runners import harbor_worker as worker
+
+PACKAGES = discover_harnesses(Path(__file__).resolve().parents[2] / "harnesses")
+PROTOCOL_AGENTS = {
+    root: manifest["model"]
+    for root, manifest in PACKAGES.items()
+    if manifest.get("model", {}).get("agent_protocol")
+}
 
 
 def _request(url, token, model="placeholder"):
@@ -336,19 +344,27 @@ def test_codex_cli_versions_select_distinct_verified_archives():
         assert len(digests) == len(versions["enum"])
 
 
-@pytest.mark.parametrize("package", ["codex-cli", "claude-code"])
+@pytest.mark.parametrize(
+    "root",
+    [
+        root
+        for root, binding in PROTOCOL_AGENTS.items()
+        if not binding.get("hooks") and binding.get("capabilities") in {"codex", "claude"}
+    ],
+    ids=lambda root: root.name,
+)
 @pytest.mark.parametrize("override", [False, True])
-def test_installed_agent_accepts_entire_package_vocabulary(tmp_path, package, override):
+def test_installed_agent_accepts_entire_package_vocabulary(tmp_path, root, override):
     pytest.importorskip("harbor")
     from harbor.agents.factory import AgentFactory
     from harbor.models.trial.config import AgentConfig
 
     from phai_eval.contracts.packages.evaluation_parameters import read_parameters
 
-    root = Path(__file__).resolve().parents[2] / "harnesses" / package
+    family = PROTOCOL_AGENTS[root]["capabilities"]
     declarations = read_parameters(root / "parameters.toml")
     kwargs = {key: item["default"] for key, item in declarations.items() if "default" in item}
-    if package == "codex-cli":
+    if family == "codex":
         kwargs.update(
             request_max_retries=2,
             stream_max_retries=3,
@@ -370,11 +386,11 @@ def test_installed_agent_accepts_entire_package_vocabulary(tmp_path, package, ov
         )
     if override:
         kwargs["subagents"] = not kwargs["subagents"]
-        if package == "codex-cli":
+        if family == "codex":
             kwargs.update(reasoning_effort="ultra", config={"features": {"goals": False}})
     assert kwargs.keys() == declarations.keys()
     relay = SimpleNamespace(api_root="http://localhost", base_url="http://localhost/v1")
-    name = "codex" if package == "codex-cli" else package
+    name = "codex" if family == "codex" else root.name
     model = {"name": "test", "context_window": 200000}
     config = worker._agent_config({"agent": name, "kwargs": kwargs}, name, model, relay, "key")
     agent = AgentFactory.create_agent_from_config(AgentConfig.model_validate(config), tmp_path)
@@ -530,6 +546,139 @@ def test_pinned_mini_compatibility_binding():
     assert strict and "cost_limit" in schema
 
 
+def _inspection_environment(tmp_path, name):
+    pytest.importorskip("harbor")
+    from harbor.models.task.config import EnvironmentConfig
+    from harbor.models.trial.paths import TrialPaths
+
+    from phai_eval.runners import docker_local as docker
+
+    directory = tmp_path / name
+    directory.mkdir()
+    (directory / "Dockerfile").write_text("FROM scratch\n")
+    return docker.LocalDockerEnvironment(
+        environment_dir=directory,
+        environment_name="test",
+        session_id="trial__verifier__1" if name == "tests" else "trial",
+        trial_paths=TrialPaths(trial_dir=tmp_path),
+        task_env_config=EnvironmentConfig(),
+        run_id="run",
+        local_mounts={},
+    )
+
+
+def test_service_inspection_deadline_records_timeout_and_still_removes_containers(tmp_path):
+    env = _inspection_environment(tmp_path, "environment")
+    from phai_eval.runners import docker_local as docker
+
+    events = []
+    receipt = {}
+    timeout = asyncio.timeout
+
+    async def compose(command, **kwargs):
+        events.append(command[0])
+        return SimpleNamespace(stdout="a" * 64)
+
+    async def inspect(*args):
+        events.append("inspect")
+        await asyncio.sleep(0)
+
+    with (
+        docker.service_evidence(receipt),
+        patch.object(env, "_run_docker_compose_command", compose),
+        patch.object(env, "prepare_logs_for_host", AsyncMock()),
+        patch.object(docker.asyncio, "timeout", lambda _: timeout(0)),
+        patch.object(docker.asyncio, "to_thread", inspect),
+    ):
+        asyncio.run(env.stop(delete=True))
+    assert events == ["ps", "inspect", "down"]
+    assert receipt["service_inspection_errors"] == [
+        {"environment": "environment", "operation": "inspect", "error_type": "TimeoutError"}
+    ]
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_trial_inspects_services_before_teardown_and_retains_evidence(tmp_path, monkeypatch, crash):
+    env = _inspection_environment(tmp_path, "tests" if crash else "environment")
+    from phai_eval.runners import docker_local as docker
+
+    events = []
+    main, sidecar = "a" * 64, "b" * 64
+    source = CredentialAndRedactionSource()
+    secret = source.register("fixture-private-value")
+
+    async def compose(command, **kwargs):
+        events.append(command[0])
+        if command[0] == "ps":
+            assert "--all" in command and "--quiet" in command
+            ids = [main] if "main" in command else [main, sidecar]
+            return SimpleNamespace(
+                stdout="\n".join(["WARN: obsolete Compose key", *ids, "deadbeef"])
+            )
+
+    def inspect(*args, timeout):
+        events.append(args[0])
+        if args[-1] == main:
+            raise RuntimeError(secret)
+        state = {
+            "Status": "exited",
+            "ExitCode": 137,
+            "OOMKilled": True,
+            "StartedAt": "",
+            "FinishedAt": "",
+            "Error": secret,
+        }
+        return SimpleNamespace(
+            stdout=json.dumps(
+                {
+                    "service": "helper",
+                    "State": state,
+                    "RestartCount": 0,
+                    "Config": {"Env": ["private"]},
+                }
+            )
+        )
+
+    async def finish():
+        if not crash:
+            await env.stop_service("main")
+        await env.stop(delete=True)
+
+    def run(*args):
+        asyncio.run(finish())
+        if crash:
+            raise RuntimeError("trial failed")
+        document = {"exception_info": {"exception_type": "AgentCrash"}}
+        result = SimpleNamespace(verifier_result=None, model_dump_json=lambda: json.dumps(document))
+        return result, tmp_path / "missing"
+
+    network = SimpleNamespace(enforcement="docker-internal")
+    monkeypatch.setattr(docker, "trial_network", lambda *_: nullcontext(network))
+    monkeypatch.setattr(docker, "_docker", inspect)
+    monkeypatch.setattr(env, "_run_docker_compose_command", compose)
+    monkeypatch.setattr(env, "prepare_logs_for_host", AsyncMock())
+    monkeypatch.setattr(worker, "_run", run)
+    receipt = worker.run_trial({}, source, "run", tmp_path, tmp_path, "task")
+    early_stop = [] if crash else ["ps", "inspect", "stop"]
+    assert events == [*early_stop, "ps", "inspect", "inspect", "down"]
+    assert receipt["service_inspection_errors"][0]["error_type"] == "RuntimeError"
+    assert secret not in json.dumps(receipt)
+    (service,) = receipt["service_summary"]
+    assert service["environment"] == env.environment_dir.name and service["service"] == "helper"
+    assert service["state"]["Error"] == "[REDACTED]"
+    assert service["state"]["ExitCode"] == 137
+    assert service["state"]["OOMKilled"] is True
+    assert "Config" not in service
+    row = score_row(receipt)
+    if crash:
+        assert row["category"] == "platform_failure"
+        assert row["cause"].get("exception_type") != "container_oom"
+    else:
+        assert row["category"] == "environment_failure"
+        assert row["cause"]["exception_type"] == "container_oom"
+        assert row["role"] == "service" and "helper (environment)" in row["cause"]["message"]
+
+
 @pytest.mark.parametrize("failure", ["AgentTimeoutError", "NonZeroAgentExitCodeError"])
 def test_verified_failures_keep_rewards_and_metadata(tmp_path, failure):
     metadata = {"subset": "physics", "raw_metric": "reward_repair"}
@@ -605,12 +754,15 @@ def test_harbor_trial_overrides_and_deadlines(tmp_path):
         trial._close_logger_handler()
 
 
-@pytest.mark.parametrize("package", ["codex-gui", "claude-code-gui"])
-def test_gui_controller_credentials_preflight_and_redaction(package):
+@pytest.mark.parametrize(
+    "root",
+    [root for root, binding in PROTOCOL_AGENTS.items() if binding.get("hooks")],
+    ids=lambda root: root.name,
+)
+def test_gui_controller_credentials_preflight_and_redaction(root):
     from phai_eval.relay.server import LOOPBACK
     from phai_eval.runners import gui_controller as gui
 
-    root = Path(__file__).resolve().parents[2] / "harnesses" / package
     config = {"harness": {"path": str(root)}}
     source = CredentialAndRedactionSource()
     with patch.dict(os.environ, {gui._TOKEN: "short"}, clear=True):
@@ -706,12 +858,11 @@ def test_nonfinite_auxiliary_reward_preserves_custom_primary(tmp_path):
     assert report["metrics"]["mean_score"] == 0.75
 
 
-@pytest.mark.parametrize("package", ["codex-cli", "codex-gui", "claude-code", "claude-code-gui"])
-def test_package_relay_enforces_protocol_and_model(tmp_path, package):
+@pytest.mark.parametrize("root", PROTOCOL_AGENTS, ids=lambda root: root.name)
+def test_package_relay_enforces_protocol_and_model(tmp_path, root):
     from phai_eval.contracts.models.model_protocols import get_protocol
     from phai_eval.relay.server import LOOPBACK
 
-    root = Path(__file__).resolve().parents[2] / "harnesses" / package
     binding = worker.package_model_binding(root)
     config = {
         "harness": {"path": str(root)},
@@ -719,16 +870,21 @@ def test_package_relay_enforces_protocol_and_model(tmp_path, package):
     }
 
     def execute(options, token, relay, *_):
-        base = relay.api_root if binding.connection == "anthropic" else relay.base_url
-        endpoint = get_protocol(binding.agent_protocol).url(base)
+        base = relay.base_url if binding.connection == "openai" else relay.api_root
+        protocol = get_protocol(binding.agent_protocol)
+        other = "openai-responses" if protocol.name == "openai-chat" else "openai-chat"
         with httpx.Client(trust_env=False, headers={"Authorization": f"Bearer {token}"}) as client:
-            wrong = client.post(relay.base_url + "/chat/completions", json={"model": "bound"})
+            wrong = client.post(get_protocol(other).url(relay.base_url), json={"model": "bound"})
             assert wrong.status_code == 400 and "Unexpected agent protocol" in wrong.text, (
                 wrong.text
             )
-            missing = client.post(endpoint, json={})
-            assert missing.status_code == 400 and "ModelMismatch" in missing.text
-            mismatch = client.post(endpoint, json={"model": "other"})
+            missing = client.post(protocol.url(base), json={})
+            if binding.connection == "gemini":
+                assert missing.status_code == 404
+                mismatch = client.post(protocol.url(base, "other"), json={"contents": []})
+            else:
+                assert missing.status_code == 400 and "ModelMismatch" in missing.text
+                mismatch = client.post(protocol.url(base), json={"model": "other"})
             assert mismatch.status_code == 400 and "ModelMismatch" in mismatch.text
 
     with (

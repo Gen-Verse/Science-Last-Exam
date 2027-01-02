@@ -22,6 +22,7 @@ from phai_qwen_runtime.parameters import consume_parameters
 from phai_qwen_runtime.stream import build_qwen_trajectory, failed_stream_summary
 
 from phai_eval.sdk.atif import write_atif_trajectory
+from phai_eval.sdk.harness_runtime import install_runtime
 from phai_relay.shared.harness_version import package_version
 
 
@@ -46,17 +47,6 @@ class PlatformQwenCode(BaseInstalledAgent):
     def configure_setup_downloads(self, download_env, route_lock):
         self.setup_download_env = dict(download_env)
 
-    async def _try_exec(self, runner, environment, command):
-        """Return (result, '') on exit 0, or (None, detail) on non-zero exit."""
-        try:
-            result = await runner(environment, command=command)
-        except NonZeroAgentExitCodeError as err:
-            return None, str(err)
-        if result.return_code != 0:
-            detail = (result.stderr or result.stdout or f"exit {result.return_code}").strip()
-            return None, detail
-        return result, ""
-
     async def install(self, environment):
         cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "phai/qwen-code"
         bundle = await asyncio.to_thread(
@@ -65,61 +55,24 @@ class PlatformQwenCode(BaseInstalledAgent):
             version=self._version,
             download_env=self.setup_download_env,
         )
-        root, node_bin, entry = native_installation(self._version)
-        use_fallback = False
-        prepared, _ = await self._try_exec(
-            self.exec_as_root, environment, "mkdir -p " + shlex.quote(root)
-        )
-        if prepared is None:
-            # Read-only rootfs containers cannot write /opt; install under /tmp so
-            # extraction and chmod work even under cap_drop: [ALL] + non-root user.
-            root, node_bin, entry = fallback_installation(self._version)
-            prepared, _ = await self._try_exec(
-                self.exec_as_agent,
-                environment,
-                "mkdir -p -m 755 " + shlex.quote(root),
-            )
-            if prepared is None:
-                raise RuntimeError("Cannot create Qwen Code installation directory")
-            use_fallback = True
+        root, *paths = native_installation(self._version)
 
-        remote_tar = f"{root}/phai-qwen-{self._version}.tar.gz"
-        await environment.upload_file(bundle, remote_tar)
-        extract_script = (
-            f"tar xzf {shlex.quote(remote_tar)} --no-same-owner -C {shlex.quote(root)}"
-            f" && rm -f {shlex.quote(remote_tar)}"
-            f" && chmod -R a+rX {shlex.quote(root)}"
+        def staged_paths(stage):
+            return tuple(stage + path.removeprefix(root) for path in paths)
+
+        stage = await install_runtime(
+            bundle,
+            scratch_dir=cache,
+            primary_root=root,
+            fallback_root=fallback_installation(self._version)[0],
+            exec_as_root=lambda command: self.exec_as_root(environment, command=command),
+            exec_as_agent=lambda command: self.exec_as_agent(environment, command=command),
+            upload_file=environment.upload_file,
+            version_argv=lambda stage: [*staged_paths(stage)[:2], "--version"],
+            expected_version=self._version,
+            exit_errors=(NonZeroAgentExitCodeError,),
         )
-        if use_fallback:
-            extracted, detail = await self._try_exec(
-                self.exec_as_agent, environment, "sh -ec " + shlex.quote(extract_script)
-            )
-            if extracted is None:
-                extracted, detail = await self._try_exec(
-                    self.exec_as_root, environment, "sh -ec " + shlex.quote(extract_script)
-                )
-            if extracted is None:
-                raise RuntimeError(f"Cannot extract Qwen Code bundle: {detail[:200]}")
-            result, version_detail = await self._try_exec(
-                self.exec_as_agent,
-                environment,
-                shlex.quote(node_bin) + " " + shlex.quote(entry) + " --version",
-            )
-        else:
-            result, version_detail = await self._try_exec(
-                self.exec_as_root,
-                environment,
-                "sh -ec "
-                + shlex.quote(
-                    extract_script + f" && {shlex.quote(node_bin)} {shlex.quote(entry)} --version"
-                ),
-            )
-        stdout = (result.stdout or "").strip() if result is not None else version_detail
-        if result is None or not re.search(
-            r"(?<![0-9.])" + re.escape(self._version) + r"(?![0-9.])", stdout
-        ):
-            raise RuntimeError(f"Uploaded Qwen Code version mismatch: {stdout[:200]}")
-        self._installation = (root, node_bin, entry)
+        self._installation = (stage, *staged_paths(stage))
 
     async def run(self, instruction, environment, context):
         self._instruction = instruction

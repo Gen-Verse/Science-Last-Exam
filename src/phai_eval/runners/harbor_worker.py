@@ -37,6 +37,7 @@ from phai_eval.metrics.stream_speed import summarize_run_stream
 from phai_eval.metrics.tokens import token_totals
 from phai_eval.relay.capture import MODEL_CAPTURE_FILE, ModelRelayCapture
 from phai_eval.relay.server import ModelRelay
+from phai_eval.runners.compose_network import main_network_isolated
 from phai_eval.runners.constants import PYPI_INDEX
 from phai_eval.runners.gui_controller import (
     configure_verifier,
@@ -44,6 +45,7 @@ from phai_eval.runners.gui_controller import (
     verifier_url,
 )
 from phai_eval.runners.terminus_compat import install_terminus_context_recovery
+from phai_eval.runners.uds_relay import UDS_BRIDGE_URL, UdsRelayDir
 from phai_eval.sdk.atomic import atomic_json
 from phai_eval.sdk.primitives import read_regular_json
 from phai_eval.sdk.redaction import PROXY_ENV_KEYS
@@ -268,8 +270,10 @@ def _host_env(agent, token, relay, controller=None):
         updates.update(
             OPENAI_API_KEY=token, OPENAI_API_BASE=relay.base_url, OPENAI_BASE_URL=relay.base_url
         )
+    if relay:
+        host = urlsplit(relay.base_url).hostname
         for key in ("NO_PROXY", "no_proxy"):
-            updates[key] = ",".join(filter(None, [os.getenv(key), relay.host]))
+            updates[key] = ",".join(filter(None, [os.getenv(key), host]))
     # Harbor can prefer host CLI login files, OAuth, or AWS over a supplied key.
     removed = {
         "CODEX_AUTH_JSON_PATH",
@@ -312,6 +316,8 @@ def _agent_setup(trial, agent):
     async def install(environment):
         from harbor.models.task.config import NetworkMode, NetworkPolicy
 
+        if getattr(environment, "phai_network_isolated", False):
+            return await setup(environment=environment)
         with environment.scoped_exec_env(env):
             async with trial._phase_network_policy(
                 environment,
@@ -355,6 +361,12 @@ def _rotate_step_tokens(trial, agent, relay):
     trial._run_step_agent = step
 
 
+def _relay_endpoint(relay, separate=False):
+    if not relay or (relay.uds_path and not separate):
+        return None
+    return relay.tcp_base_url
+
+
 def _network_plan(trial, relay, judge_relay):
     from harbor.models.task.config import NetworkMode
 
@@ -382,18 +394,19 @@ def _network_plan(trial, relay, judge_relay):
             and (step_cfg is None or step_cfg.verifier.network_mode is None)
         ):
             verifier = verifier.model_copy(update={"network_mode": NetworkMode.NO_NETWORK})
-        if resolved.verifier_env_baseline is not None:
+        separate = resolved.verifier_env_baseline is not None
+        if separate:
             verifier = allow(verifier, verifier_url(trial.config))
         return replace(
             resolved,
-            agent_phase=allow(resolved.agent_phase, relay and relay.base_url),
-            verifier_phase=allow(verifier, judge_relay and judge_relay.base_url),
+            agent_phase=allow(resolved.agent_phase, _relay_endpoint(relay)),
+            verifier_phase=allow(verifier, _relay_endpoint(judge_relay, separate)),
         )
 
     trial._network_plan = plan
 
 
-def _verifier_hook(trial, original, relay, judge_relay, judge, diagnostics):
+def _verifier_hook(trial, original, relay, judge_relay, judge, diagnostics, *, separate=False):
     async def verify(**kwargs):
         if relay:
             relay.revoke_agent_token()
@@ -405,7 +418,9 @@ def _verifier_hook(trial, original, relay, judge_relay, judge, diagnostics):
             if token:
                 trial.config.verifier.env = {
                     **previous,
-                    "PHAI_JUDGE_BASE_URL": judge_relay.base_url,
+                    "PHAI_JUDGE_BASE_URL": judge_relay.tcp_base_url
+                    if separate
+                    else judge_relay.base_url,
                     "PHAI_JUDGE_API_KEY": token,
                     "PHAI_JUDGE_MODEL": judge["name"],
                 }
@@ -436,16 +451,20 @@ def _separate_verifier_hook(trial, verifier_uploads_tests):
         ) or getattr(trial.agent_environment, "_main_image_name", None)
         if upload_tests and not env_config.docker_image and agent_image:
             env_config = env_config.model_copy(update={"docker_image": agent_image})
-        previous = trial.config.environment.kwargs.get("verifier_upload_tests")
-        trial.config.environment.kwargs["verifier_upload_tests"] = upload_tests
+        kwargs = trial.config.environment.kwargs
+        previous = kwargs.get("verifier_upload_tests")
+        agent_socket = kwargs.pop("relay_uds_dir", None)
+        kwargs["verifier_upload_tests"] = upload_tests
         try:
             async with original(env_config, key=key, plan=plan, step_cfg=step_cfg) as env:
                 yield env
         finally:
+            if agent_socket is not None:
+                kwargs["relay_uds_dir"] = agent_socket
             if previous is None:
-                trial.config.environment.kwargs.pop("verifier_upload_tests", None)
+                kwargs.pop("verifier_upload_tests", None)
             else:
-                trial.config.environment.kwargs["verifier_upload_tests"] = previous
+                kwargs["verifier_upload_tests"] = previous
 
     trial._separate_verifier_env = separate_verifier_env
 
@@ -514,6 +533,7 @@ def _execute_trial(options, agent_token, relay, judge_relay, judge, hooks, spec,
                 judge_relay,
                 judge,
                 spec.setdefault("diagnostics", {}),
+                separate=name == "_run_separate_verifier",
             )
             setattr(trial, name, hook)
         return await trial.run()
@@ -538,6 +558,41 @@ def _agent_model(name, model, kwargs, binding=None):
     return model
 
 
+def _container_listener(stack, task_dir, network, environment, container_agent, judge):
+    if not container_agent and not judge:
+        return {}
+    compose = task_dir / "environment" / "docker-compose.yaml"
+    declaration = task_dir / "task.toml"
+    isolated = False
+    shared_judge, separate_judge = judge, False
+    if declaration.is_file():
+        from harbor.models.task.config import NetworkMode, TaskConfig
+        from harbor.models.task.verifier_mode import (
+            task_has_any_separate_verifier,
+            task_has_any_shared_verifier,
+        )
+
+        # Harbor resolves the legacy allow_internet field and phase precedence.
+        task = TaskConfig.model_validate_toml(declaration.read_text())
+        isolated = task.environment.network_mode == NetworkMode.NO_NETWORK
+        shared_judge = judge and task_has_any_shared_verifier(task)
+        separate_judge = judge and task_has_any_separate_verifier(task)
+    if compose.is_file():
+        import yaml
+
+        isolated = isolated or main_network_isolated(yaml.safe_load(compose.read_text()))
+    if not isolated or not (container_agent or shared_judge):
+        return {"host": network.gateway}
+
+    directory = UdsRelayDir.create()
+    stack.callback(directory.cleanup)
+    environment["relay_uds_dir"] = str(directory.mount_dir)
+    listener = {"uds_path": directory.socket_path, "public_base_url": UDS_BRIDGE_URL}
+    if separate_judge:
+        listener["host"] = network.gateway
+    return listener
+
+
 def _run(config, source, run_id, task_dir, private, network, capture):
     harness = config["harness"]
     package = harness_package(harness)
@@ -549,6 +604,14 @@ def _run(config, source, run_id, task_dir, private, network, capture):
     controller = controller_environment(config, source)
     with ExitStack() as stack:
         relay = judge_relay = token = None
+        environment = {
+            "run_id": run_id,
+            "local_mounts": _mounts(task_dir, config.get("local_mounts", {})),
+            **network.options,
+        }
+        listener = _container_listener(
+            stack, task_dir, network, environment, bool(model) and name != "terminus-2", bool(judge)
+        )
         if model:
             model = _agent_model(name, model, harness.get("kwargs", {}), binding)
             if binding and (binding.hooks or binding.agent_protocol):
@@ -556,16 +619,14 @@ def _run(config, source, run_id, task_dir, private, network, capture):
                 if binding.agent_protocol is not None:
                     model["agent_protocol"] = binding.agent_protocol
             models = {**models, "agent": model}
-            listener = {} if name == "terminus-2" else {"host": network.gateway}
-            relay = stack.enter_context(ModelRelay(models, source, capture, **listener))
+            agent_listener = {} if name == "terminus-2" else listener
+            relay = stack.enter_context(ModelRelay(models, source, capture, **agent_listener))
             token = relay.mint_token("agent")
         if judge:
             judge_relay = (
                 relay
                 if relay and name != "terminus-2"
-                else stack.enter_context(
-                    ModelRelay({"judge": judge}, source, capture, host=network.gateway)
-                )
+                else stack.enter_context(ModelRelay({"judge": judge}, source, capture, **listener))
             )
         # Harbor writes unfiltered logs during execution. Publish only selected
         # redacted artifacts after its verifier and cleanup have finished.
@@ -576,11 +637,7 @@ def _run(config, source, run_id, task_dir, private, network, capture):
             "agent": _agent_config(harness, name, model, relay, token, binding),
             "environment": {
                 "import_path": f"{_DOCKER_MODULE}:LocalDockerEnvironment",
-                "kwargs": {
-                    "run_id": run_id,
-                    "local_mounts": _mounts(task_dir, config.get("local_mounts", {})),
-                    **network.options,
-                },
+                "kwargs": environment,
                 "delete": True,
             },
         }
@@ -599,8 +656,11 @@ def _run(config, source, run_id, task_dir, private, network, capture):
         return result, private / options["trial_name"] / "agent" / "trajectory.json"
 
 
-def trial_network(run_id, root):
-    return import_module(_DOCKER_MODULE).trial_network(run_id, root)
+@contextmanager
+def trial_network(run_id, root, receipt):
+    docker = import_module(_DOCKER_MODULE)
+    with docker.trial_network(run_id, root) as network, docker.service_evidence(receipt):
+        yield network
 
 
 def run_trial(
@@ -630,7 +690,10 @@ def run_trial(
         declaration = task_dir / "task.toml"
         if declaration.is_file():
             receipt["metadata"] = tomllib.loads(declaration.read_text()).get("metadata", {})
-        with TemporaryDirectory() as staging, trial_network(run_id, Path(staging)) as network:
+        with (
+            TemporaryDirectory() as staging,
+            trial_network(run_id, Path(staging), receipt) as network,
+        ):
             receipt["network_enforcement"] = network.enforcement
             result, trajectory = _run(
                 spec, source, run_id, task_dir, Path(staging), network, capture

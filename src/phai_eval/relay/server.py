@@ -6,7 +6,7 @@ import json
 import secrets
 import socket
 import threading
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing
 from importlib import import_module
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -55,11 +55,15 @@ class ModelRelay:
         capture_path: ModelRelayCapture | Path | str | None = None,
         host=LOOPBACK,
         *,
+        uds_path: Path | None = None,
+        public_base_url: str | None = None,
         hooks=None,
         enforce_model=False,
     ):
         self.source = source
         self.host = host
+        self.uds_path = Path(uds_path) if uds_path is not None else None
+        self._public_base_url = public_base_url
         self.capture = (
             capture_path
             if isinstance(capture_path, ModelRelayCapture)
@@ -120,13 +124,29 @@ class ModelRelay:
             return self._tokens.get(token)
 
     def __enter__(self):
-        self._socket = socket.create_server((self.host, 0))
-        self.api_root = f"http://{self.host}:{self._socket.getsockname()[1]}"
-        self.base_url = self.api_root + _API_PREFIX
-        self._loop = asyncio.new_event_loop()
-        self._stop = asyncio.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        with ExitStack() as stack:
+            self._socket = stack.enter_context(socket.create_server((self.host, 0)))
+            tcp_root = f"http://{self.host}:{self._socket.getsockname()[1]}"
+            self.api_root = (self._public_base_url or tcp_root).rstrip("/")
+            self.base_url = self.api_root + _API_PREFIX
+            self.tcp_base_url = tcp_root + _API_PREFIX
+            self._unix = None
+            if self.uds_path is not None:
+                self._unix = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+                self._unix.bind(str(self.uds_path))
+                stack.callback(self.uds_path.unlink, missing_ok=True)
+                # The runner keeps the parent private. The bind mount must
+                # accept arbitrary container UIDs even under a private umask.
+                self.uds_path.chmod(0o666)
+                self._unix.listen()
+            self._loop = asyncio.new_event_loop()
+            stack.callback(self._loop.close)
+            self._stop = asyncio.Event()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+            stack.callback(self._thread.join)
+            stack.callback(self._loop.call_soon_threadsafe, self._stop.set)
+            self._resources = stack.pop_all()
         return self
 
     def _run(self):
@@ -134,16 +154,21 @@ class ModelRelay:
             runner.run(self._serve())
 
     async def _serve(self):
-        async with await asyncio.start_server(self._handle, sock=self._socket):
+        # Stop accepting before Runner cancels the connection handlers.
+        # Waiting for idle clients to disconnect first would stall trial cleanup.
+        with ExitStack() as servers:
+            tcp = await asyncio.start_server(self._handle, sock=self._socket)
+            servers.callback(tcp.close)
+            if self._unix is not None:
+                unix = await asyncio.start_unix_server(self._handle, sock=self._unix)
+                servers.callback(unix.close)
             await self._stop.wait()
 
     def __exit__(self, *_):
-        with self._lock:
+        with self._resources, self._lock:
             self._tokens.clear()
             for session in self._sessions.values():
                 session.revoke()
-        self._loop.call_soon_threadsafe(self._stop.set)
-        self._thread.join()
 
     async def _handle(self, reader, writer):
         request = _Connection(reader, writer)

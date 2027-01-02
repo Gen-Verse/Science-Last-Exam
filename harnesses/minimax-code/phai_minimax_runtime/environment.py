@@ -40,9 +40,9 @@ def provider_config(base_url, token, model_name, parameters):
     }
 
 
-def launch(model_name, remote_logs_dir, parameters):
+def launch(model_name, remote_logs_dir, parameters, *, installation=None):
     """Return (argv, env) for running pinned MiniMax Code in exec/stream-json mode."""
-    _, node_bin, mcode_bin = native_installation(parameters["version"])
+    _, node_bin, mcode_bin = installation or native_installation(parameters["version"])
     selected = f"custom_provider:phai/{model_name}"
     argv = [
         node_bin,

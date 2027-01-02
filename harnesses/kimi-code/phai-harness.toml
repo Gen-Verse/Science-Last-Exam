@@ -1,5 +1,5 @@
 schema_version = 1
-version = "kimi-code-phai.1"
+version = "kimi-code-phai.3"
 agent = "kimi_code_agent:PlatformKimiCode"
 
 [runtime]

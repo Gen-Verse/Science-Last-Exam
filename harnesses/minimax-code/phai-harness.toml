@@ -1,5 +1,5 @@
 schema_version = 1
-version = "minimax-code-phai.1"
+version = "minimax-code-phai.4"
 agent = "minimax_code_agent:PlatformMiniMaxCode"
 
 [runtime]

@@ -530,20 +530,23 @@ class GeminiProtocol(ModelProtocol):
         return root
 
     @staticmethod
-    def matches_path(path):
+    def valid_model_id(model_id: str) -> bool:
+        return all(
+            segment not in {".", ".."} and re.fullmatch(r"[A-Za-z0-9._-]+", segment)
+            for segment in model_id.split("/")
+        )
+
+    @classmethod
+    def matches_path(cls, path):
         """Return (model_id, action) for a Gemini Developer API generation path, else None."""
         prefix = "/v1beta/models/"
         if not path.startswith(prefix):
             return None
         rest = path.removeprefix(prefix)
-        for action in (":streamGenerateContent", ":generateContent"):
+        for action in cls.extra_body_paths:
             if rest.endswith(action):
                 model_id = rest.removesuffix(action)
-                if (
-                    model_id
-                    and model_id not in {".", ".."}
-                    and re.fullmatch(r"[A-Za-z0-9._-]+", model_id)
-                ):
+                if cls.valid_model_id(model_id):
                     return model_id, action
         return None
 

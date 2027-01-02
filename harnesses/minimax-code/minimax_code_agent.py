@@ -5,19 +5,23 @@ import json
 import os
 import re
 import shlex
-import tempfile
 from contextlib import suppress
 from pathlib import Path
 
 import phai_minimax_runtime
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import BaseInstalledAgent, NonZeroAgentExitCodeError
-from phai_minimax_runtime.archive import ensure_minimax_bundle, native_installation
+from phai_minimax_runtime.archive import (
+    ensure_minimax_bundle,
+    fallback_installation,
+    native_installation,
+)
 from phai_minimax_runtime.environment import launch, provider_config
 from phai_minimax_runtime.parameters import consume_parameters
 from phai_minimax_runtime.stream import build_minimax_trajectory, failed_stream_summary
 
 from phai_eval.sdk.atif import write_atif_trajectory
+from phai_eval.sdk.harness_runtime import install_runtime
 from phai_relay.shared.harness_version import package_version
 
 
@@ -34,6 +38,7 @@ class PlatformMiniMaxCode(BaseInstalledAgent):
         super().__init__(*args, **kwargs)
         self.setup_download_env = None
         self._instruction = ""
+        self._installation = None
 
     def version(self):
         return package_version(phai_minimax_runtime.__file__)
@@ -49,22 +54,24 @@ class PlatformMiniMaxCode(BaseInstalledAgent):
             version=self._version,
             download_env=self.setup_download_env,
         )
-        root, node_bin, mcode_bin = native_installation(self._version)
-        remote_tar = f"/tmp/phai-minimax-{self._version}.tar.gz"
-        await environment.upload_file(bundle, remote_tar)
-        script = (
-            f"mkdir -p {shlex.quote(root)}"
-            f" && tar xzf {shlex.quote(remote_tar)} --no-same-owner -C {shlex.quote(root)}"
-            f" && rm -f {shlex.quote(remote_tar)}"
-            f" && chmod -R a+rX {shlex.quote(root)}"
-            f" && {shlex.quote(node_bin)} {shlex.quote(mcode_bin)} --version"
+        root, *paths = native_installation(self._version)
+
+        def staged_paths(stage):
+            return tuple(stage + path.removeprefix(root) for path in paths)
+
+        stage = await install_runtime(
+            bundle,
+            scratch_dir=cache,
+            primary_root=root,
+            fallback_root=fallback_installation(self._version)[0],
+            exec_as_root=lambda command: self.exec_as_root(environment, command=command),
+            exec_as_agent=lambda command: self.exec_as_agent(environment, command=command),
+            upload_file=environment.upload_file,
+            version_argv=lambda stage: [*staged_paths(stage)[:2], "--version"],
+            expected_version=self._version,
+            exit_errors=(NonZeroAgentExitCodeError,),
         )
-        result = await self.exec_as_root(environment, command="sh -ec " + shlex.quote(script))
-        stdout = (result.stdout or "").strip()
-        if result.return_code or not re.search(
-            r"(?<![0-9.])" + re.escape(self._version) + r"(?![0-9.])", stdout
-        ):
-            raise RuntimeError(f"Uploaded MiniMax Code version mismatch: {stdout[:200]}")
+        self._installation = (stage, *staged_paths(stage))
 
     async def run(self, instruction, environment, context):
         self._instruction = instruction
@@ -83,7 +90,9 @@ class PlatformMiniMaxCode(BaseInstalledAgent):
             task_path = (path_result.stdout or "").strip()
             if path_result.return_code or not task_path:
                 raise RuntimeError("Unable to read task-container PATH")
-            argv, env = launch(self.model_name, remote, self.effective_parameters)
+            argv, env = launch(
+                self.model_name, remote, self.effective_parameters, installation=self._installation
+            )
             env["PATH"] = task_path
             observed.update({"argv": argv, "env": dict(env)})
             cfg = provider_config(base_url, token, self.model_name, self.effective_parameters)
@@ -97,11 +106,15 @@ class PlatformMiniMaxCode(BaseInstalledAgent):
                 + shlex.quote(env["XDG_CONFIG_HOME"]),
             )
             try:
-                with tempfile.TemporaryDirectory() as folder:
-                    local_cfg = Path(folder) / "config.yaml"
-                    local_cfg.write_text(json.dumps(cfg))
-                    local_cfg.chmod(0o600)
-                    await environment.upload_file(local_cfg, remote_cfg)
+                # Replace stale files so the agent owns the new inode and umask applies.
+                await self.exec_as_agent(
+                    environment,
+                    command=(
+                        f"rm -f -- {shlex.quote(remote_cfg)} && umask 077 && set -C && "
+                        f'printf %s "$PHAI_MINIMAX_CONFIG_SECRET" > {shlex.quote(remote_cfg)}'
+                    ),
+                    env={"PHAI_MINIMAX_CONFIG_SECRET": json.dumps(cfg)},
+                )
                 assignments = " ".join(key + '="$' + key + '"' for key in env)
                 script = (
                     'prompt="$PHAI_MINIMAX_INSTRUCTION"; unset PHAI_MINIMAX_INSTRUCTION; '

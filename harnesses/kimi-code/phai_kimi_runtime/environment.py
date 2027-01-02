@@ -12,9 +12,9 @@ def resolve_provider_type(model_name, configured):
     return "kimi" if bare.startswith(_KIMI_NATIVE_PREFIXES) else "anthropic"
 
 
-def launch(token, base_url, model_name, remote_logs_dir, parameters):
+def launch(token, base_url, model_name, remote_logs_dir, parameters, *, installation=None):
     """Return (argv, env) for running pinned Kimi Code in print/stream-json mode."""
-    _, node_bin, entry = native_installation(parameters["version"])
+    _, node_bin, entry = installation or native_installation(parameters["version"])
     provider_type = resolve_provider_type(model_name, parameters["provider_type"])
     env = {
         "HOME": f"{remote_logs_dir}/home",

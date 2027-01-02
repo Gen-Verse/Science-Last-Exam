@@ -1,5 +1,5 @@
 schema_version = 1
-version = "zcode-cli-phai.1"
+version = "zcode-cli-phai.2"
 agent = "zcode_cli_agent:PlatformZCodeCli"
 
 [runtime]

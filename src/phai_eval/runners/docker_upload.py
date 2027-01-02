@@ -105,8 +105,9 @@ def _diagnostic(error, command):
 
 _DUAL_FAILURE_PREFIX = "Docker compose cp failed, and tar upload fallback also failed. cp error: "
 
-_CP_NOISE = re.compile(
-    r".+ copy .+ to .+ Copying|time=\S+ level=error msg=\"Can't "
+_CP_NOISE = (
+    r"(?P<container>[a-zA-Z0-9][a-zA-Z0-9_.-]*) (?:copy {paths} Copying|Copying {paths})|"
+    r"time=\S+ level=error msg=\"Can't "
     r"(?:add file .+ to tar|close tar writer): io: read/write on closed pipe\""
 )
 
@@ -138,7 +139,9 @@ def _missing_parent_targets(cp, source, target):
         return []
     # Compose writes archive-writer closed-pipe logs from a concurrent goroutine,
     # so benign noise lines may appear before or after the daemon error line.
-    non_noise = [line for line in copying if not _CP_NOISE.fullmatch(line)]
+    paths = rf"{re.escape(str(source))} to (?P=container):{re.escape(target)}"
+    noise = re.compile(_CP_NOISE.format(paths=paths))
+    non_noise = [line for line in copying if not noise.fullmatch(line)]
     if len(non_noise) != 1:
         return []
     matched = []

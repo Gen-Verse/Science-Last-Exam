@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from phai_eval.contracts.images.mirror_args import PREFIX, TRUSTED_HOST
+from phai_eval.contracts.packages.harness_manifest import discover_harnesses
 from phai_eval.runners import harbor_sandbox
 from phai_eval.runners.constants import RUN_LABEL
 
@@ -229,31 +230,46 @@ def test_local_agent_rejects_incompatible_provider(tmp_path):
         _local_trial(tmp_path, {"path": str(root)}, provider="openai-responses")
 
 
-@pytest.mark.parametrize("package", ["claude-code", "codex-cli"])
-@pytest.mark.parametrize("selection", ["omitted", "manifest", "alias"])
-def test_packaged_harbor_agent(tmp_path, package, selection):
-    from phai_eval.contracts.packages.evaluation_parameters import read_parameters
-    from phai_eval.contracts.packages.harness_manifest import read_harness_manifest
+def _packaged_agents():
+    packages = discover_harnesses(Path(__file__).resolve().parents[2] / "harnesses")
+    for root, manifest in packages.items():
+        binding = manifest.get("model", {})
+        if (
+            not binding.get("agent_protocol")
+            or binding.get("hooks")
+            or not binding.get("capabilities")
+        ):
+            continue
+        selections = ["omitted", "manifest"]
+        if binding["capabilities"] in {"codex", "claude"}:
+            selections.append("alias")
+        for selection in selections:
+            yield pytest.param(root, manifest, selection, id=f"{root.name}-{selection}")
 
-    root = Path(__file__).resolve().parents[2] / "harnesses" / package
-    name = read_harness_manifest(root / "phai-harness.toml")["agent"]
-    claude = package == "claude-code"
-    kwargs = (
-        {"permission_mode": "manual", "stream_idle_timeout_ms": 300000}
-        if claude
-        else {
+
+@pytest.mark.parametrize(("root", "manifest", "selection"), _packaged_agents())
+def test_packaged_harbor_agent(tmp_path, root, manifest, selection):
+    from phai_eval.contracts.packages.evaluation_parameters import read_parameters
+
+    name = manifest["agent"]
+    binding = manifest["model"]
+    family = binding["capabilities"]
+    kwargs = {}
+    if family == "claude":
+        kwargs = {"permission_mode": "manual", "stream_idle_timeout_ms": 300000}
+    elif family == "codex":
+        kwargs = {
             "upstream_api": "chat",
             "supports_system_message": False,
             "request_max_retries": 2,
             "stream_max_retries": 1,
         }
-    )
     harness = {
         "path": str(root),
         "kwargs": {**kwargs, "override_timeout_sec": 45, "agent_timeout_multiplier": 2},
     }
     if selection != "omitted":
-        harness["agent"] = name if selection == "manifest" else package
+        harness["agent"] = name if selection == "manifest" else root.name
     trial, token, relay = _local_trial(tmp_path, harness)
     agent = trial.agent
     assert type(agent).__name__ == name.split(":")[1], type(agent)
@@ -266,27 +282,36 @@ def test_packaged_harbor_agent(tmp_path, package, selection):
     assert urlsplit(env["NPM_CONFIG_REGISTRY"]).scheme == "https"
     assert token not in env.values() and "OPENAI_API_KEY" not in env
     model = relay._models["agent"][0]
-    if claude:
-        assert agent.model_name == "test"
+    if family != "codex":
         assert agent.effective_parameters["context_window"] == 200000
         assert (
             agent.effective_parameters["version"]
             == read_parameters(root / "parameters.toml")["version"]["default"]
         )
+    if binding["connection"] == "anthropic":
+        assert agent.model_name == "test"
         assert model["provider"] == "anthropic-messages"
         assert agent._extra_env["ANTHROPIC_BASE_URL"] == relay.api_root
         key = "ANTHROPIC_AUTH_TOKEN"
+    elif binding["connection"] == "gemini":
+        assert agent.model_name == "test"
+        assert model["provider"] == "google-gemini"
+        assert agent._extra_env["GOOGLE_GEMINI_BASE_URL"] == relay.api_root
+        key = "GEMINI_API_KEY"
     else:
         assert agent.model_name == "openai/test"
-        assert model["provider"] == "openai-chat" and model["supports_system_message"] is False
+        assert model.get("provider", "openai-chat") == "openai-chat"
         assert (
             agent._extra_env["OPENAI_BASE_URL"]
             == agent._extra_env["OPENAI_API_BASE"]
             == relay.base_url
         )
-        assert (
-            agent._build_effective_config()["model_providers"]["phai"]["base_url"] == relay.base_url
-        )
+        if family == "codex":
+            assert model["supports_system_message"] is False
+            assert (
+                agent._build_effective_config()["model_providers"]["phai"]["base_url"]
+                == relay.base_url
+            )
         key = "OPENAI_API_KEY"
     assert trial.config.agent.env[key] == token
     assert agent._extra_env[key] and agent._extra_env[key] != token

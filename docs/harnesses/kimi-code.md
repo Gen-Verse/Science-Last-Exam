@@ -27,7 +27,7 @@ auth_env = "KIMI_API_KEY"
 
 ## Provisioning and Isolated Execution
 
-- **Offline bundle upload**: The host worker downloads and verifies the pinned Node.js and `@moonshot-ai/kimi-code` archives, packs them into a self-contained tarball, and uploads it into `/opt/phai-kimi/<version>/`. Task containers require neither Node/npm nor outbound internet access.
+- **Offline bundle upload**: The host worker downloads and verifies the pinned Node.js and `@moonshot-ai/kimi-code` archives, packs them into a self-contained world-readable tarball via `phai_eval.sdk.harness_runtime`, and uploads it into `/opt/phai-kimi/<version>/` (falling back automatically to `/tmp/phai-kimi/<version>/` on read-only root filesystems). Task containers require neither Node/npm nor outbound internet access. `context_window` and `max_output_tokens` can also be set under `[model]` via `token-limits`.
 - **Native protocol selection (`provider_type`)**: `provider_type = "auto"` selects `kimi` for built-in Kimi model prefixes (`k3*`, `k2*`, `kimi-*`) and `anthropic` (`/v1/messages`) for other models so custom models stay on Anthropic Messages rather than falling back to Chat Completions.
 
 ## Parameters

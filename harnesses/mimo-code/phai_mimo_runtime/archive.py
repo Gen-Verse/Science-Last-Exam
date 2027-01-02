@@ -1,15 +1,15 @@
 """Pinned MiMo Code (mimo) native Linux x64 binaries verified by SHA-256 on the worker."""
 
-import fcntl
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tarfile
-import tempfile
 from pathlib import Path
 
+from phai_eval.sdk.harness_runtime import heal_file_mode, locked_cache_entry
 from phai_mimo_runtime.host_env import host_bootstrap_env, require_host_binary
 from phai_mimo_runtime.parameters import parameter_definitions
 
@@ -101,60 +101,49 @@ def ensure_mimo(
         return resolved
 
     cache = Path(cache_dir).expanduser().resolve()
-    cache.mkdir(parents=True, exist_ok=True)
-    target = cache / f"mimo-{version}"
-    binary = target / "mimo"
-    with (cache / f"mimo-{version}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+
+    def is_valid(entry):
+        binary = entry / "mimo"
+        receipt = entry / "complete.json"
         try:
-            marker = json.loads((target / "complete.json").read_text())
+            if not all(stat.S_ISREG(path.lstat().st_mode) for path in (binary, receipt)):
+                return False
+            marker = json.loads(receipt.read_text())
             if (
-                binary.is_file()
-                and not binary.is_symlink()
-                and marker["archive_sha256"] == spec["archive_sha256"]
-                and marker["binary_sha256"] == spec["binary_sha256"]
-                and _sha256(binary) == spec["binary_sha256"]
+                marker["archive_sha256"] != spec["archive_sha256"]
+                or marker["binary_sha256"] != spec["binary_sha256"]
+                or _sha256(binary) != spec["binary_sha256"]
             ):
-                return binary
+                return False
         except (OSError, ValueError, KeyError, TypeError):
-            pass
-        with tempfile.TemporaryDirectory(prefix=".mimo-install-", dir=cache) as temporary:
-            stage = Path(temporary)
-            override = (
-                archive_path or env.get("PHAI_MIMO_ARCHIVE") or os.environ.get("PHAI_MIMO_ARCHIVE")
+            return False
+        heal_file_mode(binary, 0o755)
+        return True
+
+    def build(ready):
+        override = (
+            archive_path or env.get("PHAI_MIMO_ARCHIVE") or os.environ.get("PHAI_MIMO_ARCHIVE")
+        )
+        archive = Path(override).expanduser() if override else ready.parent / "mimo.tar.gz"
+        if not override:
+            _download_file(spec["url"], archive, spec["archive_sha256"], env)
+        elif _sha256(archive) != spec["archive_sha256"]:
+            raise ValueError(f"MiMo Code {version} archive SHA-256 mismatch at {archive}")
+        extracted = ready / "mimo"
+        with tarfile.open(archive, "r:gz") as bundle:
+            member = bundle.getmember(spec["member"])
+            if not member.isfile():
+                raise ValueError("MiMo Code archive binary entry must be a regular file")
+            with bundle.extractfile(member) as src, extracted.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+        binary_digest = _sha256(extracted)
+        if binary_digest != spec["binary_sha256"]:
+            raise ValueError(
+                f"Extracted MiMo Code {version} binary SHA-256 mismatch: "
+                f"expected {spec['binary_sha256']}, got {binary_digest}"
             )
-            archive = Path(override).expanduser() if override else stage / "mimo.tar.gz"
-            if not override:
-                _download_file(spec["url"], archive, spec["archive_sha256"], env)
-            elif _sha256(archive) != spec["archive_sha256"]:
-                raise ValueError(f"MiMo Code {version} archive SHA-256 mismatch at {archive}")
-            ready = stage / "ready"
-            ready.mkdir()
-            extracted = ready / "mimo"
-            with tarfile.open(archive, "r:gz") as bundle:
-                member = bundle.getmember(spec["member"])
-                if not member.isfile():
-                    raise ValueError("MiMo Code archive binary entry must be a regular file")
-                with bundle.extractfile(member) as src, extracted.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
-            extracted.chmod(0o755)
-            binary_digest = _sha256(extracted)
-            if binary_digest != spec["binary_sha256"]:
-                raise ValueError(
-                    f"Extracted MiMo Code {version} binary SHA-256 mismatch: "
-                    f"expected {spec['binary_sha256']}, got {binary_digest}"
-                )
-            (ready / "complete.json").write_text(
-                json.dumps(
-                    {
-                        "archive_sha256": spec["archive_sha256"],
-                        "binary_sha256": binary_digest,
-                    }
-                )
-            )
-            if target.is_symlink():
-                target.unlink()
-            elif target.exists():
-                shutil.rmtree(target)
-            ready.rename(target)
-        return binary
+        (ready / "complete.json").write_text(
+            json.dumps({"archive_sha256": spec["archive_sha256"], "binary_sha256": binary_digest})
+        )
+
+    return locked_cache_entry(cache, f"mimo-{version}", is_valid=is_valid, build=build) / "mimo"
